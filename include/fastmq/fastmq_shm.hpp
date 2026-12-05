@@ -1,0 +1,421 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <cstdio>
+#include <csignal>
+#include <cerrno>
+#include <chrono>
+#include <thread>
+#include <memory>
+#include <new>
+#include <type_traits>
+#include <iostream>
+
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+#if defined(__SSE4_2__)
+    #include <nmmintrin.h>
+#elif defined(__ARM_FEATURE_CRC32)
+    #include <arm_acle.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+    #include <immintrin.h>
+    #define FASTMQ_CPU_RELAX() _mm_pause()
+#elif defined(__aarch64__)
+    #define FASTMQ_CPU_RELAX() asm volatile("yield" ::: "memory")
+#else
+    #define FASTMQ_CPU_RELAX() std::this_thread::yield()
+#endif
+
+namespace fastmq {
+
+constexpr uint32_t MAGIC_INLINE = 0x464D5131; // "FMQ1"
+constexpr uint32_t MAGIC_ARENA  = 0x464D5132; // "FMQ2"
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "64-bit atomics must be lock-free");
+static_assert(std::atomic<pid_t>::is_always_lock_free, "pid_t atomics must be lock-free");
+
+// =============================================================================
+// 1. UTILITIES: Hardware CRC32C & Process Liveness Check
+// =============================================================================
+
+template <typename T>
+inline uint32_t compute_crc32(const T& data) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>, "CRC32 requires trivially copyable types");
+    const auto* p8 = reinterpret_cast<const uint8_t*>(&data);
+    size_t len = sizeof(T);
+
+#if defined(__SSE4_2__)
+    uint64_t crc = 0xFFFFFFFF;
+    while (len >= 8) {
+        uint64_t chunk;
+        std::memcpy(&chunk, p8, sizeof(uint64_t)); // Safe for 4-byte aligned structs (compiles to 1 mov)
+     
+        crc = _mm_crc32_u64(crc, chunk);
+        p8 += 8;
+        len -= 8;
+    }
+    while (len > 0) {
+        crc = _mm_crc32_u8(static_cast<uint32_t>(crc), *p8++);
+        --len;
+    }
+    return static_cast<uint32_t>(~crc);
+
+#elif defined(__ARM_FEATURE_CRC32)
+    uint32_t crc = 0xFFFFFFFF;
+    while (len >= 8) {
+        uint64_t chunk;
+        std::memcpy(&chunk, p8, sizeof(uint64_t));
+        crc = __crc32cd(crc, chunk);
+        p8 += 8;
+        len -= 8;
+    }
+    while (len > 0) {
+        crc = __crc32cb(crc, *p8++);
+        --len;
+    }
+    return ~crc;
+
+#else
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= p8[i];
+        for (int j = 0; j < 8; ++j) {
+            crc = (crc >> 1) ^ (0xEDB88320 & -(crc & 1));
+        }
+    }
+    return ~crc;
+#endif
+}
+
+
+inline bool is_process_alive(pid_t pid) noexcept {
+    if (pid <= 0) return false;
+    return (kill(pid, 0) == 0 || errno == EPERM);
+}
+
+// =============================================================================
+// 2. SHARED RING SLOT TEMPLATE (No ODR conflicts, Cache-Line Aligned)
+// =============================================================================
+// A. uint32_t reserved
+// B. alignas(16) PayloadT data
+template <typename PayloadT>
+struct alignas(64) RingSlot {
+    static_assert(std::is_trivially_copyable_v<PayloadT>,
+                  "Shared memory payload must be trivially copyable");
+
+    std::atomic<uint64_t> seq; // Offset 0..7   (8 bytes)
+    uint32_t checksum;         // Offset 8..11  (4 bytes)
+
+    // A.
+    uint32_t reserved;         // Offset 12..15 (4 bytes - prevents dead gap, aligns data to 16B)
+    PayloadT data;             // Offset 16..   (16-byte aligned!)
+
+    //B.
+    // alignas(16) PayloadT data; // Compiler automatically inserts 4 bytes padding at offset 12..15
+
+};
+
+static_assert(offsetof(RingSlot<uint64_t>, data) == 16, "Payload must start at 16-byte offset");
+
+// =============================================================================
+// 3. MODE A: InlineRing<T, Capacity> (For Small Control/State Messages)
+// =============================================================================
+
+template <typename T, size_t Capacity = 16>
+struct InlineRing {
+    static_assert((Capacity & (Capacity - 1)) == 0 && Capacity >= 2, "Capacity must be a power of 2");
+    static_assert(sizeof(RingSlot<T>) % 64 == 0, "RingSlot must align to 64-byte cache lines");
+
+    uint32_t magic;
+    std::atomic<bool> initialized;
+    std::atomic<pid_t> writer_pid;
+
+    alignas(64) std::atomic<uint64_t> write_idx;
+    uint64_t cached_read_idx;
+
+    alignas(64) std::atomic<uint64_t> read_idx;
+    RingSlot<T> slots[Capacity];
+
+    void init_header() noexcept {
+        magic = MAGIC_INLINE;
+        write_idx.store(0, std::memory_order_relaxed);
+        cached_read_idx = 0;
+        read_idx.store(0, std::memory_order_relaxed);
+        writer_pid.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < Capacity; ++i) {
+            slots[i].seq.store(0, std::memory_order_relaxed);
+        }
+        initialized.store(true, std::memory_order_release);
+    }
+
+    bool verify_magic() const noexcept { return magic == MAGIC_INLINE; }
+
+    // Non-blocking push with backpressure check
+    bool try_push(const T& item) noexcept {
+        const uint64_t w_idx = write_idx.load(std::memory_order_relaxed);
+        if (w_idx - cached_read_idx >= Capacity) {
+            cached_read_idx = read_idx.load(std::memory_order_acquire);
+            if (w_idx - cached_read_idx >= Capacity) {
+                return false; // Ring full
+            }
+        }
+
+        RingSlot<T>& slot = slots[w_idx & (Capacity - 1)];
+        slot.seq.store(w_idx * 2 + 1, std::memory_order_release); // Mark dirty
+        slot.data = item;
+        slot.checksum = compute_crc32(slot.data);
+        slot.seq.store(w_idx * 2 + 2, std::memory_order_release); // Commit
+        write_idx.store(w_idx + 1, std::memory_order_release);
+        return true;
+    }
+
+    // Blocking push with spin + yield backpressure
+    bool push(const T& item, std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) noexcept {
+        if (try_push(item)) return true;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        int spins = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (try_push(item)) return true;
+            if (++spins < 64) FASTMQ_CPU_RELAX();
+            else std::this_thread::yield();
+        }
+        return false;
+    }
+
+    // Pop next committed message with CRC32 validation
+    bool try_pop(T& out_item, bool* out_corrupted = nullptr) noexcept {
+        if (out_corrupted) *out_corrupted = false;
+
+        const uint64_t r_idx = read_idx.load(std::memory_order_relaxed);
+        const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
+        if (r_idx >= w_idx) return false; // Empty
+
+        RingSlot<T>& slot = slots[r_idx & (Capacity - 1)];
+        if (slot.seq.load(std::memory_order_acquire) != r_idx * 2 + 2) {
+            if (out_corrupted) *out_corrupted = true;
+            return false;
+        }
+
+        T local_copy = slot.data;
+        if (compute_crc32(local_copy) != slot.checksum) {
+            if (out_corrupted) *out_corrupted = true;
+            return false;
+        }
+
+        out_item = local_copy;
+        read_idx.store(r_idx + 1, std::memory_order_release);
+        return true;
+    }
+
+    // Check if a crashed producer left an uncommitted write at write_idx
+    bool has_torn_write() const noexcept {
+        const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
+        const RingSlot<T>& slot = slots[w_idx & (Capacity - 1)];
+        return slot.seq.load(std::memory_order_acquire) == (w_idx * 2 + 1);
+    }
+};
+
+// =============================================================================
+// 4. MODE B: ArenaRing<Capacity, ArenaBytes> (Zero-Copy Images & PointClouds)
+// =============================================================================
+
+struct FrameDescriptor {
+    uint64_t arena_offset; // Relative byte offset from data_arena[0]
+    uint32_t byte_length;
+    uint32_t payload_type; // User-defined enum (e.g., 1=RGB8, 2=PointCloudXYZ)
+    uint32_t width;
+    uint32_t height;
+    uint64_t timestamp_ns;
+};
+
+template <size_t Capacity = 16, size_t ArenaBytes = 64 * 1024 * 1024>
+struct ArenaRing {
+    static_assert((Capacity & (Capacity - 1)) == 0 && Capacity >= 2, "Capacity must be a power of 2");
+    static_assert(sizeof(RingSlot<FrameDescriptor>) == 64, "Descriptor slot must be 64 bytes");
+
+    uint32_t magic;
+    std::atomic<bool> initialized;
+    std::atomic<pid_t> writer_pid;
+
+    alignas(64) std::atomic<uint64_t> write_idx;
+    uint64_t cached_read_idx;
+    uint64_t arena_write_cursor;
+
+    alignas(64) std::atomic<uint64_t> read_idx;
+    alignas(64) std::atomic<uint64_t> arena_read_cursor;
+
+    RingSlot<FrameDescriptor> slots[Capacity];
+    alignas(64) uint8_t data_arena[ArenaBytes];
+
+    struct ClaimedFrame {
+        RingSlot<FrameDescriptor>* slot;
+        uint8_t* payload_ptr;
+        uint64_t slot_idx;
+    };
+
+    void init_header() noexcept {
+        magic = MAGIC_ARENA;
+        write_idx.store(0, std::memory_order_relaxed);
+        cached_read_idx = 0;
+        arena_write_cursor = 0;
+        read_idx.store(0, std::memory_order_relaxed);
+        arena_read_cursor.store(0, std::memory_order_relaxed);
+        writer_pid.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < Capacity; ++i) {
+            slots[i].seq.store(0, std::memory_order_relaxed);
+        }
+        initialized.store(true, std::memory_order_release);
+    }
+
+    bool verify_magic() const noexcept { return magic == MAGIC_ARENA; }
+
+    // Step 1 (Producer): Claim zero-copy buffer directly in shared data_arena
+    bool try_claim(size_t required_bytes, ClaimedFrame& out_claim) noexcept {
+        if (required_bytes == 0 || required_bytes > ArenaBytes / 2) return false;
+
+        const uint64_t w_idx = write_idx.load(std::memory_order_relaxed);
+        if (w_idx - cached_read_idx >= Capacity) {
+            cached_read_idx = read_idx.load(std::memory_order_acquire);
+            if (w_idx - cached_read_idx >= Capacity) return false;
+        }
+
+        uint64_t offset = arena_write_cursor;
+        if (offset + required_bytes > ArenaBytes) {
+            offset = 0;
+        }
+
+        const uint64_t r_cursor = arena_read_cursor.load(std::memory_order_acquire);
+        if (offset < r_cursor && (offset + required_bytes) > r_cursor) {
+            return false; // Arena full (backpressure)
+}
+auto & slot = slots[w_idx & (Capacity - 1)];
+slot.seq.store(w_idx * 2 + 1, std::memory_order_release); // Mark dirty
+slot.data.arena_offset = offset;
+slot.data.byte_length = static_cast<uint32_t>(required_bytes);
+out_claim = ClaimedFrame{&slot, &data_arena[offset], w_idx};
+return true;
+}
+// Step 2 (Producer): Commit descriptor & advance cursors (64-byte SIMD aligned)
+void publish(const ClaimedFrame& claim, uint32_t type, uint32_t width, uint32_t height, uint64_t ts_ns) noexcept {
+claim.slot->data.payload_type = type;
+claim.slot->data.width = width;
+claim.slot->data.height = height;
+claim.slot->data.timestamp_ns = ts_ns;
+claim.slot->checksum = compute_crc32(claim.slot->data);
+const uint64_t next_offset = (claim.slot->data.arena_offset + claim.slot->data.byte_length + 63) & ~63ULL;
+arena_write_cursor = (next_offset >= ArenaBytes) ? 0 : next_offset;
+claim.slot->seq.store(claim.slot_idx * 2 + 2, std::memory_order_release);
+write_idx.store(claim.slot_idx + 1, std::memory_order_release);
+}
+// Step 1 (Consumer): Zero-copy read pointer into data_arena
+bool try_read(FrameDescriptor& out_desc, const uint8_t*& out_data_ptr, bool* out_corrupted = nullptr) noexcept {
+if (out_corrupted) *out_corrupted = false;
+const uint64_t r_idx = read_idx.load(std::memory_order_relaxed);
+const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
+if (r_idx >= w_idx) return false;
+auto& slot = slots[r_idx & (Capacity - 1)];
+if (slot.seq.load(std::memory_order_acquire) != r_idx * 2 + 2) {
+if (out_corrupted) *out_corrupted = true;
+return false;
+}
+if (compute_crc32(slot.data) != slot.checksum ||
+slot.data.arena_offset + slot.data.byte_length > ArenaBytes) {
+if (out_corrupted) *out_corrupted = true;
+return false;
+}
+out_desc = slot.data;
+out_data_ptr = &data_arena[slot.data.arena_offset];
+return true;
+}
+// Step 2 (Consumer): Release frame & reclaim arena space
+void release_read(const FrameDescriptor& consumed_desc) noexcept {
+const uint64_t r_idx = read_idx.load(std::memory_order_relaxed);
+const uint64_t next_r_cursor = (consumed_desc.arena_offset + consumed_desc.byte_length + 63) & ~63ULL;
+arena_read_cursor.store(next_r_cursor, std::memory_order_release);
+read_idx.store(r_idx + 1, std::memory_order_release);
+}
+bool has_torn_write() const noexcept {
+const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
+const auto& slot = slots[w_idx & (Capacity - 1)];
+return slot.seq.load(std::memory_order_acquire) == (w_idx * 2 + 1);
+}
+};
+// =============================================================================
+// 5. RAII HANDLE & AUTOMATIC SEGMENT CREATION / ATTACHMENT
+// =============================================================================
+
+template <typename RingT>
+struct ShmUnmapper {
+    void operator()(RingT* ptr) const noexcept {
+        if (ptr != nullptr) {
+            munmap(ptr, sizeof(RingT));
+        }
+    }
+};
+
+template <typename RingT>
+using ShmPtr = std::unique_ptr<RingT, ShmUnmapper<RingT>>;
+
+template <typename RingT>
+inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create, bool& out_created) {
+    out_created = false;
+    int fd = -1;
+
+    if (allow_create) {
+        fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0666);
+        if (fd >= 0) {
+            out_created = true;
+            if (ftruncate(fd, sizeof(RingT)) == -1) {
+                perror("ftruncate");
+                close(fd);
+                shm_unlink(shm_name);
+                return nullptr;
+            }
+        } else if (errno != EEXIST) {
+            perror("shm_open(O_CREAT|O_EXCL)");
+            return nullptr;
+        }
+    }
+
+    if (!out_created) {
+        fd = shm_open(shm_name, O_RDWR, 0666);
+        if (fd == -1) return nullptr;
+    }
+
+    void* raw_ptr = mmap(nullptr, sizeof(RingT), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+
+    if (raw_ptr == MAP_FAILED) {
+        perror("mmap");
+        return nullptr;
+    }
+
+    ShmPtr<RingT> ring(nullptr);
+
+    if (out_created) {
+        ring.reset(new (raw_ptr) RingT{});
+        ring->init_header();
+    } else {
+        ring.reset(std::launder(reinterpret_cast<RingT*>(raw_ptr)));
+        int retries = 100;
+        while (!ring->initialized.load(std::memory_order_acquire) && retries-- > 0) {
+            usleep(1000);
+        }
+        if (!ring->verify_magic()) {
+            std::cerr << "[fastmq] Error: Invalid shared memory magic header on " << shm_name << "\n";
+            return nullptr;
+        }
+    }
+
+    return ring;
+}
+
+} // namespace fastmq

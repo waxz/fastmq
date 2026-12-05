@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/fastmq_node.dir/link.d CMakeFiles/fastmq_node.dir/fastmq_node.cpp.o -o fastmq_node  -lrt

@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/bench_imu.dir/link.d CMakeFiles/bench_imu.dir/bench_imu_inline.cpp.o -o bench_imu  -lrt

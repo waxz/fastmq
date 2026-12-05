@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/recovery_write.dir/link.d CMakeFiles/recovery_write.dir/recovery_write.cpp.o -o recovery_write  -lrt

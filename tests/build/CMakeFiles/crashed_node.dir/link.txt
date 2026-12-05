@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/crashed_node.dir/link.d CMakeFiles/crashed_node.dir/crashed_node.cpp.o -o crashed_node  -lrt

@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/xproc_imu.dir/link.d CMakeFiles/xproc_imu.dir/cross_proc_imu.cpp.o -o xproc_imu  -lrt

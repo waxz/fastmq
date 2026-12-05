@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/orange/dev/robot_world/fastmq/tests/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

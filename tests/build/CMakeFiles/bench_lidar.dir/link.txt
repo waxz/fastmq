@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/bench_lidar.dir/link.d CMakeFiles/bench_lidar.dir/bench_lidar_arena.cpp.o -o bench_lidar  -lrt

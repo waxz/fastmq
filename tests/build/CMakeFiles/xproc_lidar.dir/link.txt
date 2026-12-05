@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/xproc_lidar.dir/link.d CMakeFiles/xproc_lidar.dir/cross_proc_lidar.cpp.o -o xproc_lidar  -lrt
