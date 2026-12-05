@@ -102,10 +102,12 @@ if(FASTMQ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     # --------------------------------------------------------------------------
     # Test Suite A: Crash Recovery Lifecycle (Sequential Steps)
     # --------------------------------------------------------------------------
-    # Step 1: Run crashed_node (exits via SIGKILL -> WILL_FAIL TRUE expects crash)
-    add_test(NAME CrashRecovery.1_SimulateCrash COMMAND crashed_node)
+    # Step 1: Run crashed_node, which SIGKILLs itself mid-write. CTest reports a signal death as a failure even with
+    # WILL_FAIL, so a script runs it and passes only if it was killed (a normal exit, any code, fails).
+    add_test(NAME CrashRecovery.1_SimulateCrash
+        COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:crashed_node>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_killed.cmake)
     set_tests_properties(CrashRecovery.1_SimulateCrash PROPERTIES
-        WILL_FAIL TRUE
         TIMEOUT 5
         RESOURCE_LOCK shm_recovery_lock
     )
