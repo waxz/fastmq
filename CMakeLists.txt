@@ -163,4 +163,28 @@ if(FASTMQ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
         RESOURCE_LOCK shm_xproc_lidar
     )
 endif()
-include(cmake/package.cmake)
+# ==============================================================================
+# 5. Python Binding (pybind11): module fastmq._fastmq
+# ==============================================================================
+# Built by `pip install .` / `uv pip install .` (scikit-build-core, pyproject.toml), or here with
+# -DFASTMQ_BUILD_PYTHON=ON -Dpybind11_DIR=$(python -m pybind11 --cmakedir).
+option(FASTMQ_BUILD_PYTHON "Build the pybind11 Python module" OFF)
+if(FASTMQ_BUILD_PYTHON)
+    find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+    find_package(pybind11 CONFIG REQUIRED)
+    pybind11_add_module(_fastmq python/src/fastmq_py.cpp)
+    target_link_libraries(_fastmq PRIVATE fastmq::fastmq)
+    target_compile_options(_fastmq PRIVATE -Wall -Wextra)
+    if(SKBUILD)
+        install(TARGETS _fastmq LIBRARY DESTINATION fastmq)
+    else()
+        # a build-tree package: PYTHONPATH=<build>/python
+        set_target_properties(_fastmq PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/fastmq")
+        configure_file(python/fastmq/__init__.py "${CMAKE_BINARY_DIR}/python/fastmq/__init__.py" COPYONLY)
+    endif()
+endif()
+
+# headers and the CMake package (not into a Python wheel)
+if(NOT SKBUILD)
+    include(cmake/package.cmake)
+endif()

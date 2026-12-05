@@ -1,0 +1,22 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "fastmq"
+version = "1.0.0"
+description = "Lock-free POSIX shared-memory message queues (Python binding of the fastmq C++ headers)"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.optional-dependencies]
+test = ["pytest", "numpy"]
+
+[tool.scikit-build]
+cmake.version = ">=3.16"
+wheel.packages = ["python/fastmq"]
+build-dir = "build/python/{wheel_tag}"
+
+[tool.scikit-build.cmake.define]
+FASTMQ_BUILD_PYTHON = "ON"
+FASTMQ_BUILD_TESTS = "OFF"

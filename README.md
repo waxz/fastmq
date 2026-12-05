@@ -159,7 +159,70 @@ void run_perception() {
 
 ---
 
-## 5. Project Structure
+## 5. Python Binding
+
+A pybind11 module with the same queues: `Publisher` / `Subscriber` (InlineRing, small messages) and
+`ArenaPublisher` / `ArenaSubscriber` (ArenaRing, large frames, copied or zero-copy).
+
+```bash
+uv pip install --python ~/.venv-robot/bin/python .     # or: pip install .   (scikit-build-core + pybind11, fetched)
+pip install git+https://github.com/waxz/fastmq         # without a clone
+python -m pytest python/tests                          # needs pytest and numpy; run it from outside a folder that
+                                                       # contains this checkout as fastmq/ (it would shadow the package)
+python python/examples/round_trip.py --policy Hybrid   # round trip between two Python processes
+```
+
+```python
+import fastmq, numpy as np
+
+# small messages: bytes or any C-contiguous buffer, up to max_size bytes
+pub = fastmq.Publisher("joint_cmd", max_size=256, capacity=64)
+pub.publish(np.array([0.1, 0.2, 0.3]), type=1)            # timestamp: now (time.monotonic_ns's clock)
+
+sub = fastmq.Subscriber("joint_cmd", max_size=256, capacity=64)   # another process, the same sizes; may start first
+msg = sub.receive(timeout=0.01)                           # a Message (data, type, timestamp_ns), or None
+q = np.frombuffer(msg.data, np.float64)
+
+# large frames
+cam = fastmq.ArenaPublisher("camera", capacity=16, arena_mb=64)
+frame = cam.claim(img.nbytes)                             # zero-copy: a writable view into shared memory
+np.frombuffer(frame.buffer, np.uint8)[:] = img.ravel()
+frame.publish(type=1, width=640, height=480)
+
+view = fastmq.ArenaSubscriber("camera", capacity=16, arena_mb=64)
+view.receive_into(lambda info, data: show(np.frombuffer(data, np.uint8)))   # zero-copy; `data` valid in the call
+f = view.receive(timeout=0.1)                             # or a copy: a Frame (data, type, width, height, timestamp_ns)
+```
+
+- The sizes are template parameters in C++, chosen at run time in Python from: `max_size` 64, 256, 1024, 4096,
+  16384, 65536 bytes; `capacity` 4, 16, 64, 256, 1024 messages; arena `capacity` 4, 8, 16, 32, 64 frames and
+  `arena_mb` 1, 4, 16, 64, 256.
+- **Reconnecting:** a subscriber can start before its publisher. `receive()` waits for the publisher as it waits for a
+  message, and `wait_for_publisher(timeout)` waits for it explicitly. When the publisher has gone (closed or crashed)
+  and the topic is a new segment (a publisher that started over: `unlink`, then create), the subscriber re-attaches
+  to it; `attaches` counts how often it attached. `reconnect=False` keeps the strict behaviour: the constructor
+  raises if no publisher came within `connect_timeout`. Processes can therefore start in any order and restart freely.
+  The connect timeout given to the C++ subscriber is at least 100 ms (with 0 it would never attach).
+- Both ends of a topic must use the same sizes. The binding checks the segment's size before mapping it and raises
+  `ValueError` on a mismatch (the C++ core would map past the end of the file). `fastmq.unlink(topic)` removes a
+  stale segment.
+- One publisher and one subscriber per topic (single producer, single consumer). A second publisher in another
+  live process is refused (`RuntimeError`).
+- `policy`: `WaitPolicy.Hybrid` (default), `BusySpin` or `NonBlocking`. Blocking calls release the GIL.
+- A checksum or sequence failure raises `fastmq.CorruptedError`.
+- **Talking to C++:** a Python message is a `fastmq::Blob<max_size>` (`include/fastmq/fastmq_blob.hpp`: a 16-byte
+  header of size, type and timestamp, then the data). `fastmq::InlinePublisher<fastmq::Blob<256>, 64>` in C++ is
+  `fastmq.Publisher(topic, max_size=256, capacity=64)` in Python. Arena frames are the same on both sides.
+- **Round trip measured:** between two Python processes on this machine, 7 float64 values sent and echoed back
+  (`python/examples/round_trip.py`) took a median of 2.0 µs. The 99th percentile was 5.5 µs with Hybrid and
+  3.1 µs with BusySpin. This was back-to-back traffic: with Hybrid, a subscriber that has gone to sleep wakes after
+  its `sleep` interval (100 µs).
+- `-march=native` is on by default, so a wheel built here is for this CPU. For a portable wheel, build with
+  `-C cmake.define.FASTMQ_ENABLE_NATIVE_ARCH=OFF`.
+
+---
+
+## 6. Project Structure
 
 ```text
 fastmq/
@@ -172,7 +235,14 @@ fastmq/
 │   ├── fastmq_shm.hpp               # Lock-free InlineRing, ArenaRing, RingSlot<T>, CRC32C
 │   ├── fastmq_node_common.hpp       # WaitPolicy and NodeOptions
 │   ├── fastmq_node_publisher.hpp    # InlinePublisher and ArenaPublisher
-│   └── fastmq_node_subscriber.hpp   # InlineSubscriber and ArenaSubscriber
+│   ├── fastmq_node_subscriber.hpp   # InlineSubscriber and ArenaSubscriber
+│   └── fastmq_blob.hpp              # Blob<N>: the Python binding's message type
+├── pyproject.toml                   # Python package build (scikit-build-core + pybind11)
+├── python/
+│   ├── src/fastmq_py.cpp            # pybind11 module fastmq._fastmq
+│   ├── fastmq/__init__.py           # the Python package
+│   ├── tests/test_fastmq.py         # pytest: round trips, arena zero-copy, size checks, cross-process
+│   └── examples/round_trip.py       # cross-process round-trip latency
 └── tests/
     ├── cross_proc_imu.cpp           # Cross-process 1000 Hz IMU latency & CPU benchmark
     ├── cross_proc_lidar.cpp         # Cross-process 30 Hz 1.2 MB zero-copy benchmark

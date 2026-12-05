@@ -1,0 +1,749 @@
+// Python binding for fastmq (pybind11): module fastmq._fastmq, wrapped by python/fastmq/__init__.py.
+//
+// The C++ queues are templates (the message type and the sizes are compile-time), Python's are chosen at run time:
+// each supported instantiation sits behind a small virtual interface and a factory picks it from the arguments.
+//   Publisher / Subscriber            InlineRing<Blob<max_size>, capacity>  (small messages, copied)
+//   ArenaPublisher / ArenaSubscriber  ArenaRing<capacity, arena_bytes>       (large frames, zero-copy possible)
+// Before attaching to an existing segment its size is checked against the one asked for: the core maps
+// sizeof(Ring) bytes without checking, so a mismatch (different sizes than the publisher's, or a stale segment)
+// would read past the end of the file (SIGBUS) instead of failing.
+// Blocking calls release the GIL.
+
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>  // std::optional -> None
+
+#include <fastmq/fastmq.hpp>
+#include <fastmq/fastmq_blob.hpp>
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace py = pybind11;
+using namespace std::chrono;
+
+namespace {
+
+// ---- helpers ----------------------------------------------------------------------------------------------------
+
+struct CorruptedError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+std::string shm_name(const std::string& topic) {
+    if (topic.empty()) throw std::invalid_argument("fastmq: empty topic");
+    if (topic.find('/', 1) != std::string::npos) throw std::invalid_argument("fastmq: a topic has no '/' after the first: " + topic);
+    return topic[0] == '/' ? topic : "/" + topic;
+}
+
+uint64_t now_ns() {
+    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+milliseconds to_ms(double seconds) {
+    if (seconds < 0) seconds = 0;
+    return milliseconds(static_cast<int64_t>(seconds * 1000.0 + 0.5));
+}
+
+// the segment's size if it exists, else -1
+long long segment_size(const std::string& name) {
+    int fd = shm_open(name.c_str(), O_RDONLY, 0);
+    if (fd < 0) return -1;
+    struct stat st {};
+    long long size = fstat(fd, &st) == 0 ? static_cast<long long>(st.st_size) : -1;
+    close(fd);
+    return size;
+}
+
+// a segment's identity: a publisher that starts over (unlink, create) makes a new file, another inode and ctime
+struct SegInfo {
+    long long size = -1;  // -1: no segment
+    unsigned long long ino = 0;
+    long long ctime_ns = 0;
+    bool same(const SegInfo& o) const { return ino == o.ino && ctime_ns == o.ctime_ns; }
+};
+
+SegInfo segment_info(const std::string& name) {
+    SegInfo out;
+    int fd = shm_open(name.c_str(), O_RDONLY, 0);
+    if (fd < 0) return out;
+    struct stat st {};
+    if (fstat(fd, &st) == 0) {
+        out.size = static_cast<long long>(st.st_size);
+        out.ino = static_cast<unsigned long long>(st.st_ino);
+        out.ctime_ns = static_cast<long long>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
+    }
+    close(fd);
+    return out;
+}
+
+// A subscriber's link to its publisher's segment, made again whenever needed (auto-reconnect):
+//  - no segment yet: not attached; attaches when the publisher creates it (a subscriber can start first)
+//  - attached, its publisher gone (closed or crashed) and the topic now another segment (the publisher started
+//    over): the old one is let go and the new one attached
+//  - attached, publisher gone, same segment: stays (a publisher that takes the segment over makes it alive again)
+// The size check runs at every attach: the wrong sizes raise ValueError rather than map past the segment's end.
+template <typename Base>
+class Attachment {
+public:
+    using Factory = std::function<std::unique_ptr<Base>()>;
+    Attachment(std::string name, Factory make, bool reconnect)
+        : name_(std::move(name)), make_(std::move(make)), reconnect_(reconnect) {}
+
+    Base* get() {
+        if (impl_) {
+            if (!reconnect_ || impl_->publisher_alive()) return impl_.get();
+            SegInfo now = segment_info(name_);
+            if (now.size > 0 && now.same(seg_)) return impl_.get();
+            impl_.reset();  // its publisher gone and the segment replaced (or removed)
+        }
+        SegInfo now = segment_info(name_);
+        if (now.size <= 0) return nullptr;  // none yet (or being created)
+        impl_ = make_();
+        seg_ = now;
+        ++attaches_;
+        return impl_.get();
+    }
+    Base* current() const { return impl_.get(); }
+    size_t attaches() const { return attaches_; }
+
+private:
+    std::string name_;
+    Factory make_;
+    bool reconnect_;
+    std::unique_ptr<Base> impl_;
+    SegInfo seg_;
+    size_t attaches_ = 0;
+};
+
+// waits in slices, re-attaching between them: up to `timeout_s` (0: one try). attempt(base, slice_s) -> got
+template <typename Base, typename Attempt>
+bool with_reconnect(Attachment<Base>& link, double timeout_s, Attempt&& attempt) {
+    const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(std::max(timeout_s, 0.0)));
+    for (;;) {
+        const double left = duration<double>(deadline - steady_clock::now()).count();
+        if (Base* b = link.get()) {
+            if (attempt(b, std::clamp(left, 0.0, 0.05))) return true;
+        } else if (left > 0) {
+            std::this_thread::sleep_for(duration<double>(std::min(left, 0.002)));
+        }
+        if (steady_clock::now() >= deadline) return false;
+    }
+}
+
+void check_segment(const std::string& name, size_t expected, const char* what) {
+    long long size = segment_size(name);
+    if (size >= 0 && static_cast<size_t>(size) != expected) {
+        throw std::invalid_argument(std::string("fastmq: topic ") + name + " exists with " + std::to_string(size) +
+                                    " bytes, a " + what + " of these sizes needs " + std::to_string(expected) +
+                                    ": use the publisher's sizes, or remove a stale segment with fastmq.unlink()");
+    }
+}
+
+fastmq::NodeOptions make_options(fastmq::WaitPolicy policy, double sleep_s, double connect_timeout_s, bool unlink_on_exit) {
+    fastmq::NodeOptions o;
+    o.policy = policy;
+    o.sleep_interval = microseconds(static_cast<int64_t>(sleep_s * 1e6));
+    // the C++ subscribers try to attach only while the timeout lasts: 0 would never try. The binding attaches only
+    // once the segment is there (Attachment), so this is only the attach itself.
+    o.connect_timeout = std::max(to_ms(connect_timeout_s), milliseconds(100));
+    o.unlink_on_exit = unlink_on_exit;
+    return o;
+}
+
+// waits as the subscribers do: spin, then (Hybrid) sleep; NonBlocking: one try
+template <typename TryFn>
+bool wait_for(TryFn&& attempt, const fastmq::NodeOptions& o, double timeout_s) {
+    if (attempt()) return true;
+    if (o.policy == fastmq::WaitPolicy::NonBlocking || timeout_s <= 0) return false;
+    const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(timeout_s));
+    int spins = 0;
+    while (steady_clock::now() < deadline) {
+        if (attempt()) return true;
+        if (o.policy == fastmq::WaitPolicy::Hybrid && ++spins > 200) std::this_thread::sleep_for(o.sleep_interval);
+        else FASTMQ_CPU_RELAX();
+    }
+    return false;
+}
+
+// ---- inline (small messages) --------------------------------------------------------------------------------------
+
+struct Message {
+    py::bytes data;
+    uint32_t type;
+    uint64_t timestamp_ns;
+};
+
+struct PubBase {
+    virtual ~PubBase() = default;
+    virtual bool publish(const uint8_t* p, size_t n, uint32_t type, uint64_t ts, double timeout_s) = 0;
+    virtual size_t max_size() const = 0;
+    virtual size_t capacity() const = 0;
+};
+
+struct SubBase {
+    virtual ~SubBase() = default;
+    // false: nothing in time; throws CorruptedError on a checksum or sequence failure
+    virtual bool receive(std::string& out, uint32_t& type, uint64_t& ts, double timeout_s) = 0;
+    virtual bool publisher_alive() const = 0;
+    virtual size_t max_size() const = 0;
+    virtual size_t capacity() const = 0;
+};
+
+template <size_t N, size_t C>
+struct Pub final : PubBase {
+    using Msg = fastmq::Blob<N>;
+    fastmq::InlinePublisher<Msg, C> pub;
+    fastmq::NodeOptions opts;
+    std::unique_ptr<Msg> buf{new Msg{}};
+
+    Pub(const std::string& name, fastmq::NodeOptions o) : pub(name, o), opts(o) {}
+
+    bool publish(const uint8_t* p, size_t n, uint32_t type, uint64_t ts, double timeout_s) override {
+        if (n > N) throw std::invalid_argument("fastmq: message of " + std::to_string(n) + " bytes, max_size is " + std::to_string(N));
+        buf->size = static_cast<uint32_t>(n);
+        buf->type = type;
+        buf->timestamp_ns = ts ? ts : now_ns();
+        std::memcpy(buf->data, p, n);
+        if (n < N) std::memset(buf->data + n, 0, N - n);  // a deterministic checksum
+        if (opts.policy == fastmq::WaitPolicy::NonBlocking || timeout_s <= 0) return pub.try_publish(*buf);
+        return pub.publish(*buf, to_ms(timeout_s));
+    }
+    size_t max_size() const override { return N; }
+    size_t capacity() const override { return C; }
+};
+
+template <size_t N, size_t C>
+struct Sub final : SubBase {
+    using Msg = fastmq::Blob<N>;
+    fastmq::InlineSubscriber<Msg, C> sub;
+    fastmq::NodeOptions opts;
+    std::unique_ptr<Msg> buf{new Msg{}};
+
+    Sub(const std::string& name, fastmq::NodeOptions o) : sub(name, o), opts(o) {}
+
+    bool receive(std::string& out, uint32_t& type, uint64_t& ts, double timeout_s) override {
+        bool corrupted = false;
+        bool got = wait_for([&] { return sub.try_receive(*buf, &corrupted) || corrupted; }, opts, timeout_s);
+        if (corrupted) throw CorruptedError("fastmq: corrupted message (checksum or sequence) on this topic");
+        if (!got) return false;
+        size_t n = buf->size <= N ? buf->size : N;
+        out.assign(reinterpret_cast<const char*>(buf->data), n);
+        type = buf->type;
+        ts = buf->timestamp_ns;
+        return true;
+    }
+    bool publisher_alive() const override { return sub.is_publisher_alive(); }
+    size_t max_size() const override { return N; }
+    size_t capacity() const override { return C; }
+};
+
+// the supported sizes: max_size in bytes, capacity in messages
+template <size_t... V> struct List {};
+using InlineSizes = List<64, 256, 1024, 4096, 16384, 65536>;
+using InlineCaps = List<4, 16, 64, 256, 1024>;
+
+template <template <size_t, size_t> class T, size_t N, size_t... Cs>
+std::unique_ptr<typename std::conditional<std::is_base_of_v<PubBase, T<N, 4>>, PubBase, SubBase>::type>
+pick_cap(size_t cap, List<Cs...>, const std::string& name, const fastmq::NodeOptions& o, const char* what) {
+    using Base = typename std::conditional<std::is_base_of_v<PubBase, T<N, 4>>, PubBase, SubBase>::type;
+    std::unique_ptr<Base> out;
+    ((cap == Cs ? (check_segment(name, sizeof(typename fastmq::InlineRing<fastmq::Blob<N>, Cs>), what),
+                   out = std::make_unique<T<N, Cs>>(name, o), true) : false) || ...);
+    if (!out) throw std::invalid_argument("fastmq: capacity must be one of 4, 16, 64, 256, 1024");
+    return out;
+}
+
+template <template <size_t, size_t> class T, size_t... Ns>
+auto pick_inline(size_t max_size, size_t cap, List<Ns...>, const std::string& name, const fastmq::NodeOptions& o, const char* what) {
+    using Base = typename std::conditional<std::is_base_of_v<PubBase, T<64, 4>>, PubBase, SubBase>::type;
+    std::unique_ptr<Base> out;
+    ((max_size == Ns ? (out = pick_cap<T, Ns>(cap, InlineCaps{}, name, o, what), true) : false) || ...);
+    if (!out) throw std::invalid_argument("fastmq: max_size must be one of 64, 256, 1024, 4096, 16384, 65536");
+    return out;
+}
+
+class Publisher {
+public:
+    Publisher(const std::string& topic, size_t max_size, size_t capacity, fastmq::WaitPolicy policy, double sleep_s,
+              bool unlink_on_exit)
+        : topic_(shm_name(topic)),
+          impl_(pick_inline<Pub>(max_size, capacity, InlineSizes{}, topic_, make_options(policy, sleep_s, 0, unlink_on_exit), "Publisher")) {}
+
+    bool publish(py::buffer data, uint32_t type, uint64_t timestamp_ns, double timeout) {
+        py::buffer_info info = data.request();  // any C-contiguous buffer is sent as its bytes
+        const size_t n = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+        if (info.ndim > 1 && !contiguous(info)) throw std::invalid_argument("fastmq: the buffer must be C-contiguous");
+        const auto* p = static_cast<const uint8_t*>(info.ptr);
+        py::gil_scoped_release nogil;
+        return impl_->publish(p, n, type, timestamp_ns, timeout);
+    }
+
+    const std::string& topic() const { return topic_; }
+    size_t max_size() const { return impl_->max_size(); }
+    size_t capacity() const { return impl_->capacity(); }
+
+    static bool contiguous(const py::buffer_info& info) {
+        py::ssize_t stride = info.itemsize;
+        for (py::ssize_t k = info.ndim - 1; k >= 0; --k) {
+            if (info.strides[k] != stride) return false;
+            stride *= info.shape[k];
+        }
+        return true;
+    }
+
+private:
+    std::string topic_;
+    std::unique_ptr<PubBase> impl_;
+};
+
+class Subscriber {
+public:
+    Subscriber(const std::string& topic, size_t max_size, size_t capacity, fastmq::WaitPolicy policy, double sleep_s,
+               double connect_timeout, bool unlink_on_exit, bool reconnect)
+        : topic_(shm_name(topic)), max_size_(max_size), capacity_(capacity),
+          link_(topic_, [this, o = make_options(policy, sleep_s, connect_timeout, unlink_on_exit)] {
+                    return pick_inline<Sub>(max_size_, capacity_, InlineSizes{}, topic_, o, "Subscriber");
+                }, reconnect) {
+        check_sizes();
+        bool ok;
+        {
+            py::gil_scoped_release nogil;  // waiting for the publisher
+            ok = wait(connect_timeout);
+        }
+        if (!ok && !reconnect) throw std::runtime_error("fastmq: timed out waiting for a publisher on " + topic_);
+    }
+
+    void check_sizes() const {
+        bool size_ok = false, cap_ok = false;
+        for (size_t v : {64, 256, 1024, 4096, 16384, 65536}) size_ok |= v == max_size_;
+        for (size_t v : {4, 16, 64, 256, 1024}) cap_ok |= v == capacity_;
+        if (!size_ok) throw std::invalid_argument("fastmq: max_size must be one of 64, 256, 1024, 4096, 16384, 65536");
+        if (!cap_ok) throw std::invalid_argument("fastmq: capacity must be one of 4, 16, 64, 256, 1024");
+    }
+
+    // attached to a live publisher within `timeout` s
+    bool wait(double timeout) {
+        const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(std::max(timeout, 0.0)));
+        for (;;) {
+            SubBase* b = link_.get();
+            if (b && b->publisher_alive()) return true;
+            if (steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(milliseconds(2));
+        }
+    }
+
+    std::optional<Message> receive(double timeout) {
+        std::string out;
+        uint32_t type = 0;
+        uint64_t ts = 0;
+        bool got;
+        {
+            py::gil_scoped_release nogil;
+            got = with_reconnect(link_, timeout, [&](SubBase* b, double slice) { return b->receive(out, type, ts, slice); });
+        }
+        if (!got) return std::nullopt;
+        return Message{py::bytes(out), type, ts};
+    }
+
+    bool wait_for_publisher(double timeout) {
+        py::gil_scoped_release nogil;
+        return wait(timeout);
+    }
+    const std::string& topic() const { return topic_; }
+    size_t max_size() const { return max_size_; }
+    size_t capacity() const { return capacity_; }
+    bool publisher_alive() {
+        SubBase* b = link_.get();
+        return b && b->publisher_alive();
+    }
+    bool attached() { return link_.get() != nullptr; }
+    size_t attaches() const { return link_.attaches(); }
+
+private:
+    std::string topic_;
+    size_t max_size_, capacity_;
+    Attachment<SubBase> link_;
+};
+
+// ---- arena (large frames) -----------------------------------------------------------------------------------------
+
+struct FrameInfo {
+    uint32_t byte_length, payload_type, width, height;
+    uint64_t timestamp_ns;
+};
+
+struct ArenaPubBase {
+    virtual ~ArenaPubBase() = default;
+    virtual uint8_t* claim(size_t n) = 0;  // nullptr: no room (backpressure); one claim open at a time
+    virtual void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) = 0;
+    virtual size_t capacity() const = 0;
+    virtual size_t arena_bytes() const = 0;
+};
+
+struct ArenaSubBase {
+    virtual ~ArenaSubBase() = default;
+    // on_frame(info, data): the data is valid only during the call
+    virtual bool receive(const std::function<void(const FrameInfo&, const uint8_t*)>& on_frame, double timeout_s) = 0;
+    virtual bool publisher_alive() const = 0;
+    virtual size_t capacity() const = 0;
+    virtual size_t arena_bytes() const = 0;
+};
+
+template <size_t C, size_t B>
+struct APub final : ArenaPubBase {
+    fastmq::ArenaPublisher<C, B> pub;
+    typename fastmq::ArenaPublisher<C, B>::ClaimedFrame frame{};
+    bool open = false;
+
+    APub(const std::string& name, fastmq::NodeOptions o) : pub(name, o) {}
+    uint8_t* claim(size_t n) override {
+        open = pub.try_claim(n, frame);
+        return open ? frame.payload_ptr : nullptr;
+    }
+    void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) override {
+        if (!open) throw std::logic_error("fastmq: no claimed frame to publish");
+        pub.publish(frame, type, w, h, ts ? ts : now_ns());
+        open = false;
+    }
+    size_t capacity() const override { return C; }
+    size_t arena_bytes() const override { return B; }
+};
+
+template <size_t C, size_t B>
+struct ASub final : ArenaSubBase {
+    fastmq::ArenaSubscriber<C, B> sub;
+    fastmq::NodeOptions opts;
+
+    ASub(const std::string& name, fastmq::NodeOptions o) : sub(name, o), opts(o) {}
+    bool receive(const std::function<void(const FrameInfo&, const uint8_t*)>& on_frame, double timeout_s) override {
+        auto cb = [&](const fastmq::FrameDescriptor& d, const uint8_t* p) {
+            on_frame(FrameInfo{d.byte_length, d.payload_type, d.width, d.height, d.timestamp_ns}, p);
+        };
+        if (opts.policy == fastmq::WaitPolicy::NonBlocking || timeout_s <= 0) {
+            return sub.receive_zero_copy(cb, milliseconds(0));
+        }
+        return sub.receive_zero_copy(cb, to_ms(timeout_s));
+    }
+    bool publisher_alive() const override { return sub.is_publisher_alive(); }
+    size_t capacity() const override { return C; }
+    size_t arena_bytes() const override { return B; }
+};
+
+constexpr size_t MB = 1024 * 1024;
+using ArenaCaps = List<4, 8, 16, 32, 64>;
+using ArenaMBs = List<1, 4, 16, 64, 256>;
+
+template <template <size_t, size_t> class T, size_t C, size_t... Ms>
+auto pick_arena_bytes(size_t mb, List<Ms...>, const std::string& name, const fastmq::NodeOptions& o, const char* what) {
+    using Base = typename std::conditional<std::is_base_of_v<ArenaPubBase, T<4, MB>>, ArenaPubBase, ArenaSubBase>::type;
+    std::unique_ptr<Base> out;
+    ((mb == Ms ? (check_segment(name, sizeof(fastmq::ArenaRing<C, Ms * MB>), what),
+                  out = std::make_unique<T<C, Ms * MB>>(name, o), true) : false) || ...);
+    if (!out) throw std::invalid_argument("fastmq: arena_mb must be one of 1, 4, 16, 64, 256");
+    return out;
+}
+
+template <template <size_t, size_t> class T, size_t... Cs>
+auto pick_arena(size_t cap, size_t mb, List<Cs...>, const std::string& name, const fastmq::NodeOptions& o, const char* what) {
+    using Base = typename std::conditional<std::is_base_of_v<ArenaPubBase, T<4, MB>>, ArenaPubBase, ArenaSubBase>::type;
+    std::unique_ptr<Base> out;
+    ((cap == Cs ? (out = pick_arena_bytes<T, Cs>(mb, ArenaMBs{}, name, o, what), true) : false) || ...);
+    if (!out) throw std::invalid_argument("fastmq: arena capacity must be one of 4, 8, 16, 32, 64");
+    return out;
+}
+
+class ArenaPublisher;
+
+// a frame claimed in the arena: fill .buffer, then publish(); writing after publish() is an error the core cannot see
+class ClaimedFrame {
+public:
+    ClaimedFrame(ArenaPublisher* owner, uint8_t* ptr, size_t n) : owner_(owner), ptr_(ptr), n_(n) {}
+    py::memoryview buffer() {
+        if (!ptr_) throw std::logic_error("fastmq: this frame was published");
+        return py::memoryview::from_memory(ptr_, static_cast<py::ssize_t>(n_), /*readonly=*/false);
+    }
+    void publish(uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns);
+    size_t size() const { return n_; }
+
+private:
+    ArenaPublisher* owner_;
+    uint8_t* ptr_;
+    size_t n_;
+};
+
+class ArenaPublisher {
+public:
+    ArenaPublisher(const std::string& topic, size_t capacity, size_t arena_mb, bool unlink_on_exit)
+        : topic_(shm_name(topic)),
+          impl_(pick_arena<APub>(capacity, arena_mb, ArenaCaps{}, topic_,
+                                 make_options(fastmq::WaitPolicy::NonBlocking, 0, 0, unlink_on_exit), "ArenaPublisher")) {}
+
+    // a copy of `data` in one go; false when the ring or the arena is full
+    bool publish(py::buffer data, uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns) {
+        py::buffer_info info = data.request();
+        if (info.ndim > 1 && !Publisher::contiguous(info)) throw std::invalid_argument("fastmq: the buffer must be C-contiguous");
+        const size_t n = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+        const auto* src = static_cast<const uint8_t*>(info.ptr);
+        py::gil_scoped_release nogil;
+        uint8_t* dst = impl_->claim(n);
+        if (!dst) return false;
+        std::memcpy(dst, src, n);
+        impl_->commit(type, width, height, timestamp_ns);
+        return true;
+    }
+
+    // zero-copy: a writable buffer in the shared arena, or None when there is no room
+    std::optional<ClaimedFrame> claim(size_t n) {
+        uint8_t* p = impl_->claim(n);
+        if (!p) return std::nullopt;
+        return ClaimedFrame(this, p, n);
+    }
+
+    void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) { impl_->commit(type, w, h, ts); }
+    const std::string& topic() const { return topic_; }
+    size_t capacity() const { return impl_->capacity(); }
+    size_t arena_bytes() const { return impl_->arena_bytes(); }
+
+private:
+    std::string topic_;
+    std::unique_ptr<ArenaPubBase> impl_;
+};
+
+void ClaimedFrame::publish(uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns) {
+    if (!ptr_) throw std::logic_error("fastmq: this frame was already published");
+    owner_->commit(type, width, height, timestamp_ns);
+    ptr_ = nullptr;
+}
+
+struct Frame {
+    py::bytes data;
+    uint32_t type, width, height;
+    uint64_t timestamp_ns;
+};
+
+class ArenaSubscriber {
+public:
+    ArenaSubscriber(const std::string& topic, size_t capacity, size_t arena_mb, fastmq::WaitPolicy policy, double sleep_s,
+                    double connect_timeout, bool unlink_on_exit, bool reconnect)
+        : topic_(shm_name(topic)), capacity_(capacity), arena_mb_(arena_mb),
+          link_(topic_, [this, o = make_options(policy, sleep_s, connect_timeout, unlink_on_exit)] {
+                    return pick_arena<ASub>(capacity_, arena_mb_, ArenaCaps{}, topic_, o, "ArenaSubscriber");
+                }, reconnect) {
+        bool cap_ok = false, mb_ok = false;
+        for (size_t v : {4, 8, 16, 32, 64}) cap_ok |= v == capacity_;
+        for (size_t v : {1, 4, 16, 64, 256}) mb_ok |= v == arena_mb_;
+        if (!cap_ok) throw std::invalid_argument("fastmq: arena capacity must be one of 4, 8, 16, 32, 64");
+        if (!mb_ok) throw std::invalid_argument("fastmq: arena_mb must be one of 1, 4, 16, 64, 256");
+        bool ok;
+        {
+            py::gil_scoped_release nogil;
+            ok = wait(connect_timeout);
+        }
+        if (!ok && !reconnect) throw std::runtime_error("fastmq: timed out waiting for a publisher on " + topic_);
+    }
+
+    bool wait(double timeout) {
+        const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(std::max(timeout, 0.0)));
+        for (;;) {
+            ArenaSubBase* b = link_.get();
+            if (b && b->publisher_alive()) return true;
+            if (steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(milliseconds(2));
+        }
+    }
+
+    // a copy of the next frame, or None
+    std::optional<Frame> receive(double timeout) {
+        std::optional<Frame> out;
+        std::string bytes;
+        FrameInfo fi{};
+        bool got;
+        {
+            py::gil_scoped_release nogil;
+            got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
+                return b->receive([&](const FrameInfo& f, const uint8_t* p) {
+                    fi = f;
+                    bytes.assign(reinterpret_cast<const char*>(p), f.byte_length);
+                }, slice);
+            });
+        }
+        if (got) out = Frame{py::bytes(bytes), fi.payload_type, fi.width, fi.height, fi.timestamp_ns};
+        return out;
+    }
+
+    // zero-copy: callback(frame_info, memoryview) with the frame in the shared arena, valid only during the call
+    bool receive_into(const py::function& callback, double timeout) {
+        std::exception_ptr err;
+        bool got;
+        {
+            py::gil_scoped_release nogil;
+            got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
+                return b->receive([&](const FrameInfo& f, const uint8_t* p) {
+                    py::gil_scoped_acquire gil;
+                    try {
+                        auto view = py::memoryview::from_memory(p, static_cast<py::ssize_t>(f.byte_length));
+                        py::dict info;
+                        info["type"] = f.payload_type;
+                        info["width"] = f.width;
+                        info["height"] = f.height;
+                        info["timestamp_ns"] = f.timestamp_ns;
+                        info["size"] = f.byte_length;
+                        callback(info, view);
+                        view.attr("release")();
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+                }, slice);
+            });
+        }
+        if (err) std::rethrow_exception(err);
+        return got;
+    }
+
+    bool wait_for_publisher(double timeout) {
+        py::gil_scoped_release nogil;
+        return wait(timeout);
+    }
+    const std::string& topic() const { return topic_; }
+    size_t capacity() const { return capacity_; }
+    size_t arena_bytes() const { return arena_mb_ * MB; }
+    bool publisher_alive() {
+        ArenaSubBase* b = link_.get();
+        return b && b->publisher_alive();
+    }
+    bool attached() { return link_.get() != nullptr; }
+    size_t attaches() const { return link_.attaches(); }
+
+private:
+    std::string topic_;
+    size_t capacity_, arena_mb_;
+    Attachment<ArenaSubBase> link_;
+};
+
+}  // namespace
+
+PYBIND11_MODULE(_fastmq, m) {
+    m.doc() = "fastmq: lock-free POSIX shared-memory queues (pybind11 binding; see the fastmq package)";
+    m.attr("VERSION") = py::make_tuple(fastmq::VERSION_MAJOR, fastmq::VERSION_MINOR, fastmq::VERSION_PATCH);
+    m.attr("INLINE_MAX_SIZES") = py::make_tuple(64, 256, 1024, 4096, 16384, 65536);
+    m.attr("INLINE_CAPACITIES") = py::make_tuple(4, 16, 64, 256, 1024);
+    m.attr("ARENA_CAPACITIES") = py::make_tuple(4, 8, 16, 32, 64);
+    m.attr("ARENA_MBS") = py::make_tuple(1, 4, 16, 64, 256);
+
+    static py::exception<CorruptedError> corrupted(m, "CorruptedError", PyExc_RuntimeError);
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const CorruptedError& e) {
+            py::set_error(corrupted, e.what());
+        }
+    });
+
+    py::enum_<fastmq::WaitPolicy>(m, "WaitPolicy")
+        .value("NonBlocking", fastmq::WaitPolicy::NonBlocking, "one try, return at once")
+        .value("BusySpin", fastmq::WaitPolicy::BusySpin, "spin while waiting (lowest latency, a full core)")
+        .value("Hybrid", fastmq::WaitPolicy::Hybrid, "spin briefly, then sleep (the default)");
+
+    m.def("unlink", [](const std::string& topic) { return shm_unlink(shm_name(topic).c_str()) == 0; }, py::arg("topic"),
+          "Remove a topic's shared-memory segment (a stale one, say); True if it existed.");
+    m.def("exists", [](const std::string& topic) { return segment_size(shm_name(topic)) >= 0; }, py::arg("topic"));
+    m.def("monotonic_ns", &now_ns, "The timestamps' clock (CLOCK_MONOTONIC, as time.monotonic_ns()).");
+
+    py::class_<Message>(m, "Message")
+        .def_readonly("data", &Message::data)
+        .def_readonly("type", &Message::type)
+        .def_readonly("timestamp_ns", &Message::timestamp_ns)
+        .def("__repr__", [](const Message& x) {
+            return "<fastmq.Message " + std::to_string(py::len(x.data)) + " bytes, type " + std::to_string(x.type) +
+                   ", t " + std::to_string(x.timestamp_ns) + " ns>";
+        });
+
+    py::class_<Publisher>(m, "Publisher")
+        .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, bool>(), py::arg("topic"),
+             py::arg("max_size") = 256, py::arg("capacity") = 64, py::arg("policy") = fastmq::WaitPolicy::Hybrid,
+             py::arg("sleep") = 100e-6, py::arg("unlink_on_exit") = false)
+        .def("publish", &Publisher::publish, py::arg("data"), py::arg("type") = 0, py::arg("timestamp_ns") = 0,
+             py::arg("timeout") = 0.05,
+             "Send `data` (bytes or any C-contiguous buffer, e.g. a numpy array) of at most max_size bytes. "
+             "timestamp_ns 0: now (monotonic). Waits up to `timeout` s while the ring is full (0: no wait); "
+             "False if it stayed full.")
+        .def_property_readonly("topic", &Publisher::topic)
+        .def_property_readonly("max_size", &Publisher::max_size)
+        .def_property_readonly("capacity", &Publisher::capacity);
+
+    py::class_<Subscriber>(m, "Subscriber",
+        "Reads a topic. It may start before its publisher and re-attaches when the publisher starts over "
+        "(reconnect=True): receive() waits for one as for a message.")
+        .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, double, bool, bool>(), py::arg("topic"),
+             py::arg("max_size") = 256, py::arg("capacity") = 64, py::arg("policy") = fastmq::WaitPolicy::Hybrid,
+             py::arg("sleep") = 100e-6, py::arg("connect_timeout") = 0.0, py::arg("unlink_on_exit") = false,
+             py::arg("reconnect") = true,
+             "connect_timeout: wait this long for a publisher first (reconnect=False: raise if none came).")
+        .def("receive", &Subscriber::receive, py::arg("timeout") = 1.0,
+             "The next message, or None after `timeout` s (0: no wait), attaching or re-attaching to the publisher "
+             "meanwhile. Raises CorruptedError on a bad checksum.")
+        .def("wait_for_publisher", &Subscriber::wait_for_publisher, py::arg("timeout") = 1.0,
+             "True once attached to a live publisher (within `timeout` s).")
+        .def_property_readonly("topic", &Subscriber::topic)
+        .def_property_readonly("max_size", &Subscriber::max_size)
+        .def_property_readonly("capacity", &Subscriber::capacity)
+        .def_property_readonly("publisher_alive", &Subscriber::publisher_alive, "Attached, and its publisher is running.")
+        .def_property_readonly("attached", &Subscriber::attached, "Attached to a segment (its publisher may be gone).")
+        .def_property_readonly("attaches", &Subscriber::attaches, "How many times it attached (more than 1: reconnected).");
+
+    py::class_<ClaimedFrame>(m, "ClaimedFrame")
+        .def_property_readonly("buffer", &ClaimedFrame::buffer, "A writable memoryview into the shared arena.")
+        .def_property_readonly("size", &ClaimedFrame::size)
+        .def("publish", &ClaimedFrame::publish, py::arg("type") = 0, py::arg("width") = 0, py::arg("height") = 0,
+             py::arg("timestamp_ns") = 0);
+
+    py::class_<ArenaPublisher>(m, "ArenaPublisher")
+        .def(py::init<const std::string&, size_t, size_t, bool>(), py::arg("topic"), py::arg("capacity") = 16,
+             py::arg("arena_mb") = 64, py::arg("unlink_on_exit") = false)
+        .def("publish", &ArenaPublisher::publish, py::arg("data"), py::arg("type") = 0, py::arg("width") = 0,
+             py::arg("height") = 0, py::arg("timestamp_ns") = 0,
+             "Copy `data` into the arena and publish it; False when the ring or the arena is full.")
+        .def("claim", &ArenaPublisher::claim, py::arg("size"), py::keep_alive<0, 1>(),
+             "Zero-copy: a ClaimedFrame of `size` bytes in the arena (fill .buffer, then .publish()), or None.")
+        .def_property_readonly("topic", &ArenaPublisher::topic)
+        .def_property_readonly("capacity", &ArenaPublisher::capacity)
+        .def_property_readonly("arena_bytes", &ArenaPublisher::arena_bytes);
+
+    py::class_<Frame>(m, "Frame")
+        .def_readonly("data", &Frame::data)
+        .def_readonly("type", &Frame::type)
+        .def_readonly("width", &Frame::width)
+        .def_readonly("height", &Frame::height)
+        .def_readonly("timestamp_ns", &Frame::timestamp_ns)
+        .def("__repr__", [](const Frame& x) {
+            return "<fastmq.Frame " + std::to_string(py::len(x.data)) + " bytes, type " + std::to_string(x.type) + ", " +
+                   std::to_string(x.width) + "x" + std::to_string(x.height) + ">";
+        });
+
+    py::class_<ArenaSubscriber>(m, "ArenaSubscriber", "Reads frames; reconnects as Subscriber does.")
+        .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, double, bool, bool>(), py::arg("topic"),
+             py::arg("capacity") = 16, py::arg("arena_mb") = 64, py::arg("policy") = fastmq::WaitPolicy::Hybrid,
+             py::arg("sleep") = 100e-6, py::arg("connect_timeout") = 0.0, py::arg("unlink_on_exit") = false,
+             py::arg("reconnect") = true)
+        .def("wait_for_publisher", &ArenaSubscriber::wait_for_publisher, py::arg("timeout") = 1.0)
+        .def_property_readonly("attached", &ArenaSubscriber::attached)
+        .def_property_readonly("attaches", &ArenaSubscriber::attaches)
+        .def("receive", &ArenaSubscriber::receive, py::arg("timeout") = 1.0, "A copy of the next frame, or None.")
+        .def("receive_into", &ArenaSubscriber::receive_into, py::arg("callback"), py::arg("timeout") = 1.0,
+             "Zero-copy: callback(info: dict, data: memoryview) with the next frame in the arena; the view is "
+             "released when the callback returns. False if nothing came in time.")
+        .def_property_readonly("topic", &ArenaSubscriber::topic)
+        .def_property_readonly("capacity", &ArenaSubscriber::capacity)
+        .def_property_readonly("arena_bytes", &ArenaSubscriber::arena_bytes)
+        .def_property_readonly("publisher_alive", &ArenaSubscriber::publisher_alive);
+}
