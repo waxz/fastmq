@@ -114,13 +114,14 @@ public:
         return impl_.get();
     }
     Base* current() const { return impl_.get(); }
+    std::shared_ptr<Base> shared() const { return impl_; }  // keeps this mapping alive (a buffer handed to Python)
     size_t attaches() const { return attaches_; }
 
 private:
     std::string name_;
     Factory make_;
     bool reconnect_;
-    std::unique_ptr<Base> impl_;
+    std::shared_ptr<Base> impl_;  // shared: a buffer handed to Python keeps the mapping it points into
     SegInfo seg_;
     size_t attaches_ = 0;
 };
@@ -377,6 +378,21 @@ private:
 
 // ---- arena (large frames) -----------------------------------------------------------------------------------------
 
+// A buffer in shared memory handed to Python (a memoryview over it, numpy arrays, slices): it owns a reference to the
+// mapping, so the memory stays mapped however long Python keeps any view of it (after the publisher or subscriber is
+// deleted, after a reconnect). Memory safety only: what the data holds once the frame is released is up to the
+// publisher.
+struct SharedBuffer {
+    std::shared_ptr<void> keep;
+    uint8_t* ptr;
+    size_t n;
+    bool readonly;
+};
+
+py::memoryview shared_view(std::shared_ptr<void> keep, const uint8_t* p, size_t n, bool readonly) {
+    return py::memoryview(py::cast(SharedBuffer{std::move(keep), const_cast<uint8_t*>(p), n, readonly}));
+}
+
 struct FrameInfo {
     uint32_t byte_length, payload_type, width, height;
     uint64_t timestamp_ns;
@@ -462,21 +478,23 @@ auto pick_arena(size_t cap, size_t mb, List<Cs...>, const std::string& name, con
     return out;
 }
 
-class ArenaPublisher;
-
 // a frame claimed in the arena: fill .buffer, then publish(); writing after publish() is an error the core cannot see
 class ClaimedFrame {
 public:
-    ClaimedFrame(ArenaPublisher* owner, uint8_t* ptr, size_t n) : owner_(owner), ptr_(ptr), n_(n) {}
+    ClaimedFrame(std::shared_ptr<ArenaPubBase> owner, uint8_t* ptr, size_t n) : owner_(std::move(owner)), ptr_(ptr), n_(n) {}
     py::memoryview buffer() {
         if (!ptr_) throw std::logic_error("fastmq: this frame was published");
-        return py::memoryview::from_memory(ptr_, static_cast<py::ssize_t>(n_), /*readonly=*/false);
+        return shared_view(owner_, ptr_, n_, /*readonly=*/false);
     }
-    void publish(uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns);
+    void publish(uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns) {
+        if (!ptr_) throw std::logic_error("fastmq: this frame was already published");
+        owner_->commit(type, width, height, timestamp_ns);
+        ptr_ = nullptr;
+    }
     size_t size() const { return n_; }
 
 private:
-    ArenaPublisher* owner_;
+    std::shared_ptr<ArenaPubBase> owner_;  // the publisher's mapping: alive while this frame or a view of it is
     uint8_t* ptr_;
     size_t n_;
 };
@@ -506,7 +524,7 @@ public:
     std::optional<ClaimedFrame> claim(size_t n) {
         uint8_t* p = impl_->claim(n);
         if (!p) return std::nullopt;
-        return ClaimedFrame(this, p, n);
+        return ClaimedFrame(impl_, p, n);
     }
 
     void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) { impl_->commit(type, w, h, ts); }
@@ -516,14 +534,8 @@ public:
 
 private:
     std::string topic_;
-    std::unique_ptr<ArenaPubBase> impl_;
+    std::shared_ptr<ArenaPubBase> impl_;  // shared with the frames claimed (and their buffers)
 };
-
-void ClaimedFrame::publish(uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns) {
-    if (!ptr_) throw std::logic_error("fastmq: this frame was already published");
-    owner_->commit(type, width, height, timestamp_ns);
-    ptr_ = nullptr;
-}
 
 struct Frame {
     py::bytes data;
@@ -588,10 +600,11 @@ public:
         {
             py::gil_scoped_release nogil;
             got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
+                std::shared_ptr<ArenaSubBase> keep = link_.shared();  // == b: the mapping the view points into
                 return b->receive([&](const FrameInfo& f, const uint8_t* p) {
                     py::gil_scoped_acquire gil;
                     try {
-                        auto view = py::memoryview::from_memory(p, static_cast<py::ssize_t>(f.byte_length));
+                        auto view = shared_view(keep, p, f.byte_length, /*readonly=*/true);
                         py::dict info;
                         info["type"] = f.payload_type;
                         info["width"] = f.width;
@@ -700,6 +713,13 @@ PYBIND11_MODULE(_fastmq, m) {
         .def_property_readonly("publisher_alive", &Subscriber::publisher_alive, "Attached, and its publisher is running.")
         .def_property_readonly("attached", &Subscriber::attached, "Attached to a segment (its publisher may be gone).")
         .def_property_readonly("attaches", &Subscriber::attaches, "How many times it attached (more than 1: reconnected).");
+
+    py::class_<SharedBuffer>(m, "SharedBuffer", py::buffer_protocol(),
+                             "Memory in a shared-memory segment; keeps the segment mapped while any view of it lives.")
+        .def_buffer([](SharedBuffer& b) {
+            return py::buffer_info(b.ptr, 1, py::format_descriptor<uint8_t>::format(), 1,
+                                   {static_cast<py::ssize_t>(b.n)}, {static_cast<py::ssize_t>(1)}, b.readonly);
+        });
 
     py::class_<ClaimedFrame>(m, "ClaimedFrame")
         .def_property_readonly("buffer", &ClaimedFrame::buffer, "A writable memoryview into the shared arena.")

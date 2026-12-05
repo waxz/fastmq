@@ -3,6 +3,8 @@ backpressure, size checks, timeouts.  pytest python/tests  (after `uv pip instal
 
 import multiprocessing as mp
 import os
+import subprocess
+import sys
 import time
 
 import numpy as np
@@ -173,3 +175,97 @@ def _late_publisher(topic):
     pub = fastmq.Publisher(topic, max_size=64, capacity=4)
     pub.publish(b"late")
     time.sleep(1.0)  # alive while it is read
+
+
+# ---- regressions from the safety audit (2026-12-06) -----------------------------------------------------------------
+
+def test_arena_never_overwrites_unread_frames(topic):
+    """Three 400 KB frames in a 1 MB arena, none read: the third would wrap onto the first; it is refused instead."""
+    pub = fastmq.ArenaPublisher(topic, capacity=16, arena_mb=1)
+    sub = fastmq.ArenaSubscriber(topic, capacity=16, arena_mb=1, connect_timeout=0.5)
+    n = 400 * 1024
+    assert [pub.publish(bytes([i + 1]) * n, type=i) for i in range(3)] == [True, True, False]
+    f = sub.receive(0.1)
+    assert f.type == 0 and f.data == b"\x01" * n
+    assert pub.publish(b"\x03" * n, type=2)  # frame 0 released: room at the start again
+    assert sub.receive(0.1).data == b"\x02" * n and sub.receive(0.1).data == b"\x03" * n
+    for i in range(200):  # many wraps with varying sizes, every frame intact and in order
+        k = 1000 + 7919 * i % 300_000
+        assert pub.publish(bytes([i % 251]) * k, type=i)
+        g = sub.receive(0.1)
+        assert g.type == i and len(g.data) == k and g.data[0] == g.data[-1] == i % 251
+
+
+def _run(code: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+
+
+def test_buffers_keep_their_mapping_alive(topic):
+    """A claimed frame's buffer and a view kept from receive_into stay valid after the publisher / subscriber are
+    gone (they used to point into unmapped memory: a segfault). Run in a child so a crash fails the test."""
+    r = _run(f"""
+import gc, fastmq
+pub = fastmq.ArenaPublisher({topic!r}, capacity=4, arena_mb=1)
+buf = pub.claim(4096).buffer
+del pub; gc.collect(); fastmq.unlink({topic!r})
+buf[0] = 1; assert buf[0] == 1
+pub = fastmq.ArenaPublisher({topic!r}, capacity=4, arena_mb=1)
+sub = fastmq.ArenaSubscriber({topic!r}, capacity=4, arena_mb=1, connect_timeout=0.5)
+pub.publish(b"A" * 100)
+kept = []
+assert sub.receive_into(lambda info, v: kept.append(v[:]), 0.1)
+del sub, pub; gc.collect(); fastmq.unlink({topic!r})
+assert bytes(kept[0][:3]) == b"AAA"
+print("ok")
+""")
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr
+
+
+_CRAFT = """
+import mmap, os, struct, fastmq
+def crc32c(b):
+    crc = 0xFFFFFFFF
+    for x in b:
+        crc ^= x
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 & -(crc & 1))
+    return crc ^ 0xFFFFFFFF
+T = {topic!r}
+p = fastmq.ArenaPublisher(T, capacity=4, arena_mb=1); del p   # a segment with no live writer
+fd = os.open("/dev/shm/" + T.lstrip("/"), os.O_RDWR); m = mmap.mmap(fd, 4096); os.close(fd)
+"""
+
+
+def test_corrupt_arena_header_is_not_trusted(topic):
+    """Offsets and lengths in shared memory are untrusted: a huge write cursor (publisher) or a descriptor whose
+    offset + length overflows (subscriber) used to write or read outside the mapping."""
+    if not crc_is_crc32c():
+        pytest.skip("this build's CRC is not CRC32C (no SSE4.2)")
+    pub = _run(_CRAFT.format(topic=topic) + """
+struct.pack_into("<Q", m, 80, 2**64 - 524288); m.close()   # arena_write_cursor
+p = fastmq.ArenaPublisher(T, capacity=4, arena_mb=1)
+assert p.publish(b"x" * 524288)
+print("ok")
+""")
+    assert pub.returncode == 0 and pub.stdout.strip() == "ok", pub.stderr
+    fastmq.unlink(topic)
+    sub = _run(_CRAFT.format(topic=topic) + """
+desc = struct.pack("<QIIIIQ", 2**64 - 2**31, 2**31, 0, 0, 0, 0)
+struct.pack_into("<Q", m, 64, 1)                            # write_idx: one frame
+struct.pack_into("<QII", m, 256, 2, crc32c(desc), 0)        # its slot: committed, a valid checksum
+m[256 + 16:256 + 48] = desc; m.close()
+s = fastmq.ArenaSubscriber(T, capacity=4, arena_mb=1, connect_timeout=0.2)
+try:
+    f = s.receive(0.1)
+    assert f is None, "a frame from outside the arena"
+except fastmq.CorruptedError:
+    pass
+print("ok")
+""")
+    assert sub.returncode == 0 and sub.stdout.strip() == "ok", sub.stderr
+
+
+def crc_is_crc32c() -> bool:
+    import platform
+
+    return platform.machine() in ("x86_64", "AMD64", "aarch64", "arm64")

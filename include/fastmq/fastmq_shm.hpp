@@ -282,20 +282,35 @@ struct ArenaRing {
         if (required_bytes == 0 || required_bytes > ArenaBytes / 2) return false;
 
         const uint64_t w_idx = write_idx.load(std::memory_order_relaxed);
-        if (w_idx - cached_read_idx >= Capacity) {
-            cached_read_idx = read_idx.load(std::memory_order_acquire);
-            if (w_idx - cached_read_idx >= Capacity) return false;
-        }
+        // The arena's free space depends on where the oldest unread frame starts, so read read_idx fresh here (not
+        // the cached copy): a stale value only makes the check more conservative.
+        const uint64_t r_idx = read_idx.load(std::memory_order_acquire);
+        cached_read_idx = r_idx;
+        if (w_idx - r_idx >= Capacity) return false;
 
-        uint64_t offset = arena_write_cursor;
-        if (offset + required_bytes > ArenaBytes) {
-            offset = 0;
+        // All bounds are checked by subtraction: the cursors live in shared memory and may be garbage after a
+        // takeover of a corrupt segment, so `a + b` could overflow.
+        const auto fits = [](uint64_t off, uint64_t len, uint64_t end) noexcept { return off <= end && len <= end - off; };
+        uint64_t w = arena_write_cursor;
+        if (w >= ArenaBytes) w = 0;  // corrupt, or exactly at the end
+        uint64_t offset;
+        if (r_idx == w_idx) {
+            // Nothing unread: the whole arena is free.
+            offset = fits(w, required_bytes, ArenaBytes) ? w : 0;
+        } else {
+            // Unread frames occupy [s, w) going forward from the oldest one's start s (wrapping at the end).
+            // s == w with unread frames means the arena is completely full.
+            const uint64_t s = slots[r_idx & (Capacity - 1)].data.arena_offset;
+            if (s >= ArenaBytes) return false;  // corrupt descriptor: refuse rather than write anywhere
+            if (s < w) {
+                if (fits(w, required_bytes, ArenaBytes)) offset = w;
+                else if (required_bytes <= s) offset = 0;
+                else return false;  // Arena full (backpressure)
+            } else {
+                if (fits(w, required_bytes, s)) offset = w;  // s == w: full (required_bytes > 0)
+                else return false;  // Arena full (backpressure)
+            }
         }
-
-        const uint64_t r_cursor = arena_read_cursor.load(std::memory_order_acquire);
-        if (offset < r_cursor && (offset + required_bytes) > r_cursor) {
-            return false; // Arena full (backpressure)
-}
 auto & slot = slots[w_idx & (Capacity - 1)];
 slot.seq.store(w_idx * 2 + 1, std::memory_order_release); // Mark dirty
 slot.data.arena_offset = offset;
@@ -326,8 +341,8 @@ if (slot.seq.load(std::memory_order_acquire) != r_idx * 2 + 2) {
 if (out_corrupted) *out_corrupted = true;
 return false;
 }
-if (compute_crc32(slot.data) != slot.checksum ||
-slot.data.arena_offset + slot.data.byte_length > ArenaBytes) {
+if (compute_crc32(slot.data) != slot.checksum || slot.data.arena_offset > ArenaBytes ||
+slot.data.byte_length > ArenaBytes - slot.data.arena_offset) {  // no overflow: offset and length are untrusted
 if (out_corrupted) *out_corrupted = true;
 return false;
 }
