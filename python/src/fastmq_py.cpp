@@ -14,7 +14,7 @@
 // released before the lock is taken, never the other way round, so a thread holding a lock never waits for a thread
 // that holds the GIL while waiting for that lock. receive_into's callback takes the GIL back inside the locked region
 // (lock, then GIL: the same order); a callback that calls back into its own subscriber raises RuntimeError rather than
-// deadlocking.
+// deadlocking. receive() does the same to build its bytes straight from the message (Locked::take_gil): one copy.
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>  // std::optional -> None
@@ -80,12 +80,18 @@ private:
 };
 
 // Releases the GIL, then takes the lock; on leaving, lets the lock go, then takes the GIL back. Needs the GIL held.
+// take_gil() takes the GIL back early, with the lock still held (lock, then GIL: the allowed order), to make Python
+// objects from what the lock guards; drop_gil() lets it go again (a long copy into an object only this thread has).
 class Locked {
 public:
-    explicit Locked(ObjLock& l) : lk_(l) {}
+    explicit Locked(ObjLock& l) : nogil_(std::in_place), lk_(l) {}
+    void take_gil() { nogil_.reset(); }
+    void drop_gil() {
+        if (!nogil_) nogil_.emplace();
+    }
 
 private:
-    py::gil_scoped_release nogil_;  // first: released before the lock is taken, re-acquired after it is let go
+    std::optional<py::gil_scoped_release> nogil_;  // first: released before the lock is taken, re-acquired after it is let go
     std::unique_lock<ObjLock> lk_;
 };
 
@@ -141,19 +147,33 @@ SegInfo segment_info(const std::string& name) {
 //  - attached, publisher gone, same segment: stays (a publisher that takes the segment over makes it alive again)
 //  - a segment that exists but is not initialised yet (its publisher still creating it): not attached yet either
 // The size check runs at every attach: the wrong sizes raise ValueError rather than map past the segment's end.
+// get() runs at every receive, so its syscalls are rate-limited (at most one round per CHECK_EVERY):
+//  - publisher alive: kill(pid, 0) again only once CHECK_EVERY has passed, or at once if the segment's writer pid
+//    changed (a clean exit sets it to 0: seen at the next call). A crash is seen within CHECK_EVERY.
+//  - publisher gone, same segment: the segment is looked up again (shm_open + fstat) only once CHECK_EVERY has passed,
+//    or at once if the old ring has something unread (never read from the old segment once it was replaced) or its
+//    writer pid changed (a publisher taking the segment over).
 // Not thread-safe: its owner calls it under the owner's lock.
 template <typename Base>
 class Attachment {
 public:
     using Factory = std::function<std::unique_ptr<Base>()>;
+    static constexpr steady_clock::duration CHECK_EVERY = milliseconds(20);
     Attachment(std::string name, Factory make, bool reconnect)
         : name_(std::move(name)), make_(std::move(make)), reconnect_(reconnect) {}
 
     Base* get() {
         if (impl_) {
-            if (!reconnect_ || impl_->publisher_alive()) return impl_.get();
-            SegInfo now = segment_info(name_);
-            if (now.size > 0 && now.same(seg_)) return impl_.get();
+            if (!reconnect_) return impl_.get();
+            const pid_t pid = impl_->writer_pid();
+            const auto now = steady_clock::now();
+            if (pid == checked_pid_ && now < next_check_ && (alive_ || !impl_->has_unread())) return impl_.get();
+            next_check_ = now + CHECK_EVERY;
+            checked_pid_ = pid;
+            alive_ = fastmq::is_process_alive(pid);
+            if (alive_) return impl_.get();
+            SegInfo seg = segment_info(name_);
+            if (seg.size > 0 && seg.same(seg_)) return impl_.get();
             impl_.reset();  // its publisher gone and the segment replaced (or removed)
         }
         SegInfo now = segment_info(name_);
@@ -166,6 +186,7 @@ public:
         }
         seg_ = now;
         ++attaches_;
+        next_check_ = {};  // the new one checked at the next call
         return impl_.get();
     }
     Base* current() const { return impl_.get(); }
@@ -179,6 +200,9 @@ private:
     std::shared_ptr<Base> impl_;  // shared: a buffer handed to Python keeps the mapping it points into
     SegInfo seg_;
     size_t attaches_ = 0;
+    steady_clock::time_point next_check_{};  // the next liveness / segment check is due then
+    pid_t checked_pid_ = 0;                  // the writer pid that check saw
+    bool alive_ = false;                     // and its verdict
 };
 
 // waits in slices, re-attaching between them: up to `timeout_s` (0: one try). attempt(base, slice_s) -> got
@@ -222,13 +246,14 @@ bool wait_for(TryFn&& attempt, const fastmq::NodeOptions& o, double timeout_s) {
     if (attempt()) return true;
     if (o.policy == fastmq::WaitPolicy::NonBlocking || timeout_s <= 0) return false;
     const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(timeout_s));
-    int spins = 0;
-    while (steady_clock::now() < deadline) {
+    for (int spins = 1;; ++spins) {
         if (attempt()) return true;
-        if (o.policy == fastmq::WaitPolicy::Hybrid && ++spins > 200) std::this_thread::sleep_for(o.sleep_interval);
+        const bool sleeping = o.policy == fastmq::WaitPolicy::Hybrid && spins > 200;
+        if (sleeping) std::this_thread::sleep_for(o.sleep_interval);
         else FASTMQ_CPU_RELAX();
+        // the clock every 16 spins while spinning (a try is a few loads), at every wake-up while sleeping
+        if ((sleeping || (spins & 15) == 0) && steady_clock::now() >= deadline) return false;
     }
-    return false;
 }
 
 // ---- inline (small messages) --------------------------------------------------------------------------------------
@@ -248,9 +273,12 @@ struct PubBase {
 
 struct SubBase {
     virtual ~SubBase() = default;
-    // false: nothing in time; throws CorruptedError on a checksum or sequence failure
-    virtual bool receive(std::string& out, uint32_t& type, uint64_t& ts, double timeout_s) = 0;
+    // false: nothing in time; throws CorruptedError on a checksum or sequence failure. The message's bytes are
+    // [data, data + n) in this object's buffer: valid until its next receive.
+    virtual bool receive(const uint8_t*& data, size_t& n, uint32_t& type, uint64_t& ts, double timeout_s) = 0;
     virtual bool publisher_alive() const = 0;
+    virtual pid_t writer_pid() const = 0;  // as the segment records it (no syscall)
+    virtual bool has_unread() = 0;
     virtual size_t max_size() const = 0;
     virtual size_t capacity() const = 0;
 };
@@ -261,6 +289,7 @@ struct Pub final : PubBase {
     fastmq::InlinePublisher<Msg, C> pub;
     fastmq::NodeOptions opts;
     std::unique_ptr<Msg> buf{new Msg{}};
+    size_t dirty = 0;  // buf->data beyond this is zero
 
     Pub(const std::string& name, fastmq::NodeOptions o) : pub(name, o), opts(o) {}
 
@@ -270,7 +299,10 @@ struct Pub final : PubBase {
         buf->type = type;
         buf->timestamp_ns = ts ? ts : now_ns();
         std::memcpy(buf->data, p, n);
-        if (n < N) std::memset(buf->data + n, 0, N - n);  // a deterministic checksum
+        // the unused tail stays zero (a deterministic checksum, which covers the whole Blob): only what the last
+        // message wrote past n is cleared, not all N bytes each time
+        if (n < dirty) std::memset(buf->data + n, 0, dirty - n);
+        dirty = n;
         if (opts.policy == fastmq::WaitPolicy::NonBlocking || timeout_s <= 0) return pub.try_publish(*buf);
         return pub.publish(*buf, to_ms(timeout_s));
     }
@@ -287,18 +319,20 @@ struct Sub final : SubBase {
 
     Sub(const std::string& name, fastmq::NodeOptions o) : sub(name, o), opts(o) {}
 
-    bool receive(std::string& out, uint32_t& type, uint64_t& ts, double timeout_s) override {
+    bool receive(const uint8_t*& data, size_t& n, uint32_t& type, uint64_t& ts, double timeout_s) override {
         bool corrupted = false;
         bool got = wait_for([&] { return sub.try_receive(*buf, &corrupted) || corrupted; }, opts, timeout_s);
         if (corrupted) throw CorruptedError("fastmq: corrupted message (checksum or sequence) on this topic");
         if (!got) return false;
-        size_t n = buf->size <= N ? buf->size : N;
-        out.assign(reinterpret_cast<const char*>(buf->data), n);
+        data = buf->data;
+        n = buf->size <= N ? buf->size : N;
         type = buf->type;
         ts = buf->timestamp_ns;
         return true;
     }
     bool publisher_alive() const override { return sub.is_publisher_alive(); }
+    pid_t writer_pid() const override { return sub.publisher_pid(); }
+    bool has_unread() override { return sub.has_unread(); }
     size_t max_size() const override { return N; }
     size_t capacity() const override { return C; }
 };
@@ -399,17 +433,18 @@ public:
         }
     }
 
+    // the bytes object is made from the subscriber's buffer under the lock, with the GIL taken back (lock, then GIL)
     std::optional<Message> receive(double timeout) {
-        std::string out;
+        const uint8_t* data = nullptr;
+        size_t n = 0;
         uint32_t type = 0;
         uint64_t ts = 0;
-        bool got;
-        {
-            Locked lock(lock_);
-            got = with_reconnect(link_, timeout, [&](SubBase* b, double slice) { return b->receive(out, type, ts, slice); });
+        Locked lock(lock_);
+        if (!with_reconnect(link_, timeout, [&](SubBase* b, double slice) { return b->receive(data, n, type, ts, slice); })) {
+            return std::nullopt;
         }
-        if (!got) return std::nullopt;
-        return Message{py::bytes(out), type, ts};
+        lock.take_gil();
+        return Message{py::bytes(reinterpret_cast<const char*>(data), n), type, ts};
     }
 
     bool wait_for_publisher(double timeout) {
@@ -457,10 +492,21 @@ py::memoryview shared_view(std::shared_ptr<void> keep, const uint8_t* p, size_t 
     return py::memoryview(py::cast(SharedBuffer{std::move(keep), const_cast<uint8_t*>(p), n, readonly}));
 }
 
+// a frame's descriptor; in Python receive_into's `info`: attributes and also info["type"] etc. (read-only mapping)
 struct FrameInfo {
     uint32_t byte_length, payload_type, width, height;
     uint64_t timestamp_ns;
 };
+constexpr const char* FRAME_INFO_KEYS[] = {"type", "width", "height", "timestamp_ns", "size"};
+
+py::object frame_info_item(const FrameInfo& f, const std::string& key) {
+    if (key == "type") return py::int_(f.payload_type);
+    if (key == "width") return py::int_(f.width);
+    if (key == "height") return py::int_(f.height);
+    if (key == "timestamp_ns") return py::int_(f.timestamp_ns);
+    if (key == "size") return py::int_(f.byte_length);
+    throw py::key_error(key);
+}
 
 // One claim open at a time: the core keeps a single claimed slot. Each claim gets a generation number, and only the
 // open claim's generation can publish, so a stale ClaimedFrame cannot publish another claim's descriptor.
@@ -480,6 +526,8 @@ struct ArenaSubBase {
     // on_frame(info, data): the data is valid only during the call
     virtual bool receive(const std::function<void(const FrameInfo&, const uint8_t*)>& on_frame, double timeout_s) = 0;
     virtual bool publisher_alive() const = 0;
+    virtual pid_t writer_pid() const = 0;  // as the segment records it (no syscall)
+    virtual bool has_unread() = 0;
     virtual size_t capacity() const = 0;
     virtual size_t arena_bytes() const = 0;
 };
@@ -531,6 +579,8 @@ struct ASub final : ArenaSubBase {
         return sub.receive_zero_copy(cb, to_ms(timeout_s));
     }
     bool publisher_alive() const override { return sub.is_publisher_alive(); }
+    pid_t writer_pid() const override { return sub.publisher_pid(); }
+    bool has_unread() override { return sub.has_unread(); }
     size_t capacity() const override { return C; }
     size_t arena_bytes() const override { return B; }
 };
@@ -691,23 +741,30 @@ public:
         }
     }
 
-    // a copy of the next frame, or None
+    // a copy of the next frame, or None. One copy, arena -> bytes: inside the frame's callback (lock held) the GIL is
+    // taken back to allocate the bytes object (lock, then GIL), and let go again for a large memcpy (the object is
+    // this thread's alone until returned).
     std::optional<Frame> receive(double timeout) {
-        std::optional<Frame> out;
-        std::string bytes;
+        py::object bytes;  // before `lock`: released with the GIL held
         FrameInfo fi{};
-        bool got;
-        {
-            Locked lock(lock_);
-            got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
-                return b->receive([&](const FrameInfo& f, const uint8_t* p) {
-                    fi = f;
-                    bytes.assign(reinterpret_cast<const char*>(p), f.byte_length);
-                }, slice);
-            });
-        }
-        if (got) out = Frame{py::bytes(bytes), fi.payload_type, fi.width, fi.height, fi.timestamp_ns};
-        return out;
+        Locked lock(lock_);
+        const bool got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
+            return b->receive([&](const FrameInfo& f, const uint8_t* p) {
+                fi = f;
+                lock.take_gil();
+                PyObject* raw = PyBytes_FromStringAndSize(nullptr, static_cast<py::ssize_t>(f.byte_length));
+                if (!raw) {  // the frame stays unread (not released): the error propagates
+                    PyErr_Clear();
+                    throw std::bad_alloc();
+                }
+                bytes = py::reinterpret_steal<py::object>(raw);
+                if (f.byte_length >= 64 * 1024) lock.drop_gil();
+                std::memcpy(PyBytes_AS_STRING(raw), p, f.byte_length);
+            }, slice);
+        });
+        if (!got) return std::nullopt;
+        lock.take_gil();
+        return Frame{py::reinterpret_borrow<py::bytes>(bytes), fi.payload_type, fi.width, fi.height, fi.timestamp_ns};
     }
 
     // zero-copy: callback(frame_info, memoryview) with the frame in the shared arena, valid only during the call.
@@ -725,13 +782,7 @@ public:
                     py::gil_scoped_acquire gil;
                     try {
                         auto view = shared_view(keep, p, f.byte_length, /*readonly=*/true);
-                        py::dict info;
-                        info["type"] = f.payload_type;
-                        info["width"] = f.width;
-                        info["height"] = f.height;
-                        info["timestamp_ns"] = f.timestamp_ns;
-                        info["size"] = f.byte_length;
-                        callback(info, view);
+                        callback(py::cast(f), view);
                         view.attr("release")();
                     } catch (...) {
                         err = std::current_exception();
@@ -873,6 +924,52 @@ PYBIND11_MODULE(_fastmq, m) {
         .def_property_readonly("capacity", &ArenaPublisher::capacity)
         .def_property_readonly("arena_bytes", &ArenaPublisher::arena_bytes);
 
+    py::class_<FrameInfo>(m, "FrameInfo",
+        "A frame's descriptor, as receive_into's `info`: attributes type, width, height, timestamp_ns, size, and the "
+        "same as a read-only mapping (info[\"type\"], keys(), dict(info)).")
+        .def_readonly("type", &FrameInfo::payload_type)
+        .def_readonly("width", &FrameInfo::width)
+        .def_readonly("height", &FrameInfo::height)
+        .def_readonly("timestamp_ns", &FrameInfo::timestamp_ns)
+        .def_readonly("size", &FrameInfo::byte_length)
+        .def("__getitem__", &frame_info_item, py::arg("key"))
+        .def("get", [](const FrameInfo& f, const std::string& key, py::object dflt) {
+            for (const char* k : FRAME_INFO_KEYS) if (key == k) return frame_info_item(f, key);
+            return dflt;
+        }, py::arg("key"), py::arg("default") = py::none())
+        .def("__contains__", [](const FrameInfo&, const py::object& key) {
+            if (!py::isinstance<py::str>(key)) return false;
+            const auto k = key.cast<std::string>();
+            for (const char* name : FRAME_INFO_KEYS) if (k == name) return true;
+            return false;
+        })
+        .def("__len__", [](const FrameInfo&) { return std::size(FRAME_INFO_KEYS); })
+        .def("keys", [](const FrameInfo&) { return py::make_tuple("type", "width", "height", "timestamp_ns", "size"); })
+        .def("values", [](const FrameInfo& f) {
+            return py::make_tuple(f.payload_type, f.width, f.height, f.timestamp_ns, f.byte_length);
+        })
+        .def("items", [](const FrameInfo& f) {
+            return py::make_tuple(py::make_tuple("type", f.payload_type), py::make_tuple("width", f.width),
+                                  py::make_tuple("height", f.height), py::make_tuple("timestamp_ns", f.timestamp_ns),
+                                  py::make_tuple("size", f.byte_length));
+        })
+        .def("__iter__", [](const FrameInfo&) {
+            return py::iter(py::make_tuple("type", "width", "height", "timestamp_ns", "size"));
+        })
+        .def("__eq__", [](const FrameInfo& f, const py::object& other) {
+            if (py::isinstance<FrameInfo>(other)) {
+                const auto& g = other.cast<const FrameInfo&>();
+                return f.payload_type == g.payload_type && f.width == g.width && f.height == g.height &&
+                       f.timestamp_ns == g.timestamp_ns && f.byte_length == g.byte_length;
+            }
+            return py::isinstance<py::dict>(other) && py::dict(py::cast(f)).equal(other);
+        })
+        .def("__repr__", [](const FrameInfo& f) {
+            return "FrameInfo(type=" + std::to_string(f.payload_type) + ", width=" + std::to_string(f.width) +
+                   ", height=" + std::to_string(f.height) + ", timestamp_ns=" + std::to_string(f.timestamp_ns) +
+                   ", size=" + std::to_string(f.byte_length) + ")";
+        });
+
     py::class_<Frame>(m, "Frame")
         .def_readonly("data", &Frame::data)
         .def_readonly("type", &Frame::type)
@@ -894,7 +991,8 @@ PYBIND11_MODULE(_fastmq, m) {
         .def_property_readonly("attaches", &ArenaSubscriber::attaches)
         .def("receive", &ArenaSubscriber::receive, py::arg("timeout") = 1.0, "A copy of the next frame, or None.")
         .def("receive_into", &ArenaSubscriber::receive_into, py::arg("callback"), py::arg("timeout") = 1.0,
-             "Zero-copy: callback(info: dict, data: memoryview) with the next frame in the arena; the view is "
+             "Zero-copy: callback(info: FrameInfo, data: memoryview) with the next frame in the arena (info: attributes "
+             "or info[\"type\"] as before); the view is "
              "released when the callback returns. False if nothing came in time. The frame is consumed even if the "
              "callback raises (the exception propagates; the frame is not delivered again). The callback must not "
              "call this subscriber (RuntimeError).")

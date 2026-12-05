@@ -193,6 +193,7 @@ frame.publish(type=1, width=640, height=480)
 
 view = fastmq.ArenaSubscriber("camera", capacity=16, arena_mb=64)
 view.receive_into(lambda info, data: show(np.frombuffer(data, np.uint8)))   # zero-copy; `data` valid in the call
+                                                          # info: a FrameInfo, info.type or info["type"]
 f = view.receive(timeout=0.1)                             # or a copy: a Frame (data, type, width, height, timestamp_ns)
 ```
 
@@ -202,7 +203,8 @@ f = view.receive(timeout=0.1)                             # or a copy: a Frame (
 - **Reconnecting:** a subscriber can start before its publisher. `receive()` waits for the publisher as it waits for a
   message, and `wait_for_publisher(timeout)` waits for it explicitly. When the publisher has gone (closed or crashed)
   and the topic is a new segment (a publisher that started over: `unlink`, then create), the subscriber re-attaches
-  to it; `attaches` counts how often it attached. `reconnect=False` keeps the strict behaviour: the constructor
+  to it; `attaches` counts how often it attached. The checks are rate-limited (no syscall per `receive()`): a clean
+  exit of the publisher is seen at once, a crash and a new segment within 20 ms. `reconnect=False` keeps the strict behaviour: the constructor
   raises if no publisher came within `connect_timeout`. Processes can therefore start in any order and restart freely.
   The connect timeout given to the C++ subscriber is at least 100 ms (with 0 it would never attach).
 - Both ends of a topic must use the same sizes. The binding checks the segment's size before mapping it and raises
@@ -222,7 +224,9 @@ f = view.receive(timeout=0.1)                             # or a copy: a Frame (
 - **`receive_into` callbacks:** the frame is consumed when the callback returns, also when it raises: the exception
   propagates to the caller and the frame is not delivered again (re-delivering would loop forever on a frame the
   callback cannot handle). Use `receive()` (a copy) if a frame must survive a failed handler. The callback must not
-  call its own subscriber (that raises `RuntimeError`).
+  call its own subscriber (that raises `RuntimeError`). `info` is a `fastmq.FrameInfo` (type, width, height,
+  timestamp_ns, size) read as attributes (`info.type`) or as a read-only mapping (`info["type"]`, `dict(info)`); it
+  used to be a dict, so code that indexes it keeps working, but it can no longer be modified in place.
 - A checksum or sequence failure raises `fastmq.CorruptedError`.
 - **Talking to C++:** a Python message is a `fastmq::Blob<max_size>` (`include/fastmq/fastmq_blob.hpp`: a 16-byte
   header of size, type and timestamp, then the data). `fastmq::InlinePublisher<fastmq::Blob<256>, 64>` in C++ is

@@ -80,10 +80,13 @@ public:
         return false;
     }
 
-    bool is_publisher_alive() const noexcept {
-        pid_t pid = ring_->writer_pid.load(std::memory_order_acquire);
-        return is_process_alive(pid);
-    }
+    bool is_publisher_alive() const noexcept { return is_process_alive(publisher_pid()); }
+
+    // the writer's pid as the segment records it, without the liveness syscall (0: none; a crashed one stays)
+    pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }
+
+    // something unread in the ring (does not consume)
+    bool has_unread() noexcept { return ring_->has_unread(); }
 
 private:
     std::string topic_;
@@ -169,10 +172,13 @@ public:
         return false;
     }
 
-    bool is_publisher_alive() const noexcept {
-        pid_t pid = ring_->writer_pid.load(std::memory_order_acquire);
-        return is_process_alive(pid);
-    }
+    bool is_publisher_alive() const noexcept { return is_process_alive(publisher_pid()); }
+
+    // the writer's pid as the segment records it, without the liveness syscall (0: none; a crashed one stays)
+    pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }
+
+    // something unread in the ring (does not consume)
+    bool has_unread() noexcept { return ring_->has_unread(); }
 
 private:
     std::string topic_;

@@ -156,6 +156,7 @@ struct InlineRing {
     uint64_t cached_read_idx;
 
     alignas(64) std::atomic<uint64_t> read_idx;
+    uint64_t cached_write_idx;  // consumer-private cache of write_idx (in read_idx's cache line, which had room)
     RingSlot<T> slots[Capacity];
 
     void init_header() noexcept {
@@ -163,6 +164,7 @@ struct InlineRing {
         write_idx.store(0, std::memory_order_relaxed);
         cached_read_idx = 0;
         read_idx.store(0, std::memory_order_relaxed);
+        cached_write_idx = 0;
         writer_pid.store(0, std::memory_order_relaxed);
         for (size_t i = 0; i < Capacity; ++i) {
             slots[i].seq.store(0, std::memory_order_relaxed);
@@ -195,13 +197,13 @@ struct InlineRing {
     bool push(const T& item, std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) noexcept {
         if (try_push(item)) return true;
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-        int spins = 0;
-        while (std::chrono::steady_clock::now() < deadline) {
+        for (uint32_t spins = 1;; ++spins) {
             if (try_push(item)) return true;
-            if (++spins < 64) FASTMQ_CPU_RELAX();
+            if (spins < 64) FASTMQ_CPU_RELAX();
             else std::this_thread::yield();
+            // the clock every 16 tries only (a try is a few loads while the ring stays full)
+            if ((spins & 15) == 0 && std::chrono::steady_clock::now() >= deadline) return false;
         }
-        return false;
     }
 
     // Pop next committed message with CRC32 validation
@@ -209,8 +211,7 @@ struct InlineRing {
         if (out_corrupted) *out_corrupted = false;
 
         const uint64_t r_idx = read_idx.load(std::memory_order_relaxed);
-        const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
-        if (r_idx >= w_idx) return false; // Empty
+        if (!has_committed(r_idx)) return false; // Empty
 
         RingSlot<T>& slot = slots[r_idx & (Capacity - 1)];
         if (slot.seq.load(std::memory_order_acquire) != r_idx * 2 + 2) {
@@ -229,11 +230,24 @@ struct InlineRing {
         return true;
     }
 
+    // Consumer: anything unread (does not consume)
+    bool has_unread() noexcept { return has_committed(read_idx.load(std::memory_order_relaxed)); }
+
     // Check if a crashed producer left an uncommitted write at write_idx
     bool has_torn_write() const noexcept {
         const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
         const RingSlot<T>& slot = slots[w_idx & (Capacity - 1)];
         return slot.seq.load(std::memory_order_acquire) == (w_idx * 2 + 1);
+    }
+
+private:
+    // Consumer: is slot r_idx committed (write_idx past it)? write_idx is reloaded (acquire) only when the cached
+    // value says empty. A cached value is a past write_idx, so never ahead of the real one (write_idx only grows);
+    // reading a slot past the cache is still ordered by the acquire load of its seq in try_pop.
+    bool has_committed(uint64_t r_idx) noexcept {
+        if (r_idx < cached_write_idx) return true;
+        cached_write_idx = write_idx.load(std::memory_order_acquire);
+        return r_idx < cached_write_idx;
     }
 };
 
@@ -264,6 +278,7 @@ struct ArenaRing {
     uint64_t arena_write_cursor;
 
     alignas(64) std::atomic<uint64_t> read_idx;
+    uint64_t cached_write_idx;  // consumer-private cache of write_idx (in read_idx's cache line, which had room)
     alignas(64) std::atomic<uint64_t> arena_read_cursor;
 
     RingSlot<FrameDescriptor> slots[Capacity];
@@ -281,6 +296,7 @@ struct ArenaRing {
         cached_read_idx = 0;
         arena_write_cursor = 0;
         read_idx.store(0, std::memory_order_relaxed);
+        cached_write_idx = 0;
         arena_read_cursor.store(0, std::memory_order_relaxed);
         writer_pid.store(0, std::memory_order_relaxed);
         for (size_t i = 0; i < Capacity; ++i) {
@@ -348,8 +364,7 @@ write_idx.store(claim.slot_idx + 1, std::memory_order_release);
 bool try_read(FrameDescriptor& out_desc, const uint8_t*& out_data_ptr, bool* out_corrupted = nullptr) noexcept {
 if (out_corrupted) *out_corrupted = false;
 const uint64_t r_idx = read_idx.load(std::memory_order_relaxed);
-const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
-if (r_idx >= w_idx) return false;
+if (!has_committed(r_idx)) return false;
 auto& slot = slots[r_idx & (Capacity - 1)];
 if (slot.seq.load(std::memory_order_acquire) != r_idx * 2 + 2) {
 if (out_corrupted) *out_corrupted = true;
@@ -375,6 +390,16 @@ bool has_torn_write() const noexcept {
 const uint64_t w_idx = write_idx.load(std::memory_order_acquire);
 const auto& slot = slots[w_idx & (Capacity - 1)];
 return slot.seq.load(std::memory_order_acquire) == (w_idx * 2 + 1);
+}
+// Consumer: anything unread (does not consume)
+bool has_unread() noexcept { return has_committed(read_idx.load(std::memory_order_relaxed)); }
+
+private:
+// Consumer: as InlineRing::has_committed (write_idx reloaded only when the cache says empty)
+bool has_committed(uint64_t r_idx) noexcept {
+if (r_idx < cached_write_idx) return true;
+cached_write_idx = write_idx.load(std::memory_order_acquire);
+return r_idx < cached_write_idx;
 }
 };
 // =============================================================================

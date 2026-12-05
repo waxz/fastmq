@@ -17,6 +17,7 @@ Large frames (images, point clouds) through an ArenaRing, copied or zero-copy:
     sub = fastmq.ArenaSubscriber("camera", capacity=16, arena_mb=64)
     frame = sub.receive(timeout=0.1)                                    # a copy (Frame), or
     sub.receive_into(lambda info, view: process(np.frombuffer(view, np.uint8)))  # zero-copy, view valid in the call
+                                                                        # info: FrameInfo (info.type or info["type"])
 
 A topic has one publisher and one subscriber (single producer, single consumer); a second publisher, in another
 process or this one, raises RuntimeError. Segments are private to their user. Each object may be used from several
@@ -26,11 +27,15 @@ A C++ node talks to a Python one with fastmq::Blob<max_size> as its message type
 InlinePublisher<fastmq::Blob<256>, 64> is Publisher(max_size=256, capacity=64).
 """
 
+from collections.abc import Mapping as _Mapping
+
 from ._fastmq import (ARENA_CAPACITIES, ARENA_MBS, INLINE_CAPACITIES, INLINE_MAX_SIZES, VERSION, ArenaPublisher,
-                      ArenaSubscriber, ClaimedFrame, CorruptedError, Frame, Message, Publisher, Subscriber, WaitPolicy,
-                      exists, monotonic_ns, unlink)
+                      ArenaSubscriber, ClaimedFrame, CorruptedError, Frame, FrameInfo, Message, Publisher, Subscriber,
+                      WaitPolicy, exists, monotonic_ns, unlink)
+
+_Mapping.register(FrameInfo)  # receive_into's info: info.type and info["type"] (it used to be a dict)
 
 __version__ = ".".join(map(str, VERSION))
-__all__ = ["Publisher", "Subscriber", "ArenaPublisher", "ArenaSubscriber", "Message", "Frame", "ClaimedFrame",
+__all__ = ["Publisher", "Subscriber", "ArenaPublisher", "ArenaSubscriber", "Message", "Frame", "FrameInfo", "ClaimedFrame",
            "WaitPolicy", "CorruptedError", "unlink", "exists", "monotonic_ns", "INLINE_MAX_SIZES", "INLINE_CAPACITIES",
            "ARENA_CAPACITIES", "ARENA_MBS"]

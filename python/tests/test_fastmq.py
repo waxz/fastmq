@@ -520,3 +520,99 @@ def test_large_arena_subscriber_attaches_during_creation(topic):
     finally:
         proc.join(10)
     assert proc.exitcode == 0
+
+
+# ---- regressions from the efficiency pass (2026-12-06) --------------------------------------------------------------
+
+def test_frame_info_attributes_and_items(topic):
+    """receive_into's info is a FrameInfo (it was a dict made per frame): attributes, and item access as before."""
+    from collections.abc import Mapping
+
+    pub = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+    sub = fastmq.ArenaSubscriber(topic, capacity=4, arena_mb=1)
+    assert pub.publish(b"0123456789", type=7, width=3, height=4, timestamp_ns=42)
+    seen = []
+    assert sub.receive_into(lambda info, view: seen.append((info, bytes(view))), 0.1)
+    info, data = seen[0]  # (kept past the call: it is a copy of the descriptor, unlike the view)
+    assert data == b"0123456789"
+    expected = {"type": 7, "width": 3, "height": 4, "timestamp_ns": 42, "size": 10}
+    assert (info.type, info.width, info.height, info.timestamp_ns, info.size) == (7, 3, 4, 42, 10)
+    assert all(info[k] == v for k, v in expected.items())
+    assert dict(info) == expected and info == expected and isinstance(info, Mapping)
+    assert list(info) == list(expected) and len(info) == 5 and "type" in info and "nope" not in info and 1 not in info
+    assert info.get("size") == 10 and info.get("nope", -1) == -1
+    with pytest.raises(KeyError):
+        info["nope"]
+    d = {"ok": True}
+    d.update(info)  # as the older tests use it
+    assert d["type"] == 7 and "FrameInfo(type=7" in repr(info)
+
+
+def test_large_frames_round_trip_byte_exact(topic):
+    """receive() copies a frame once, straight into its bytes (it went through a std::string): large frames of
+    several sizes, back to back, arrive byte for byte."""
+    pub = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=16)
+    sub = fastmq.ArenaSubscriber(topic, capacity=4, arena_mb=16)
+    rng = np.random.default_rng(0)
+    for n in (8 * 1024 * 1024, 1, 65535, 65536, 3 * 1024 * 1024 + 7, 4 * 1024 * 1024):
+        data = rng.integers(0, 256, n, dtype=np.uint8).tobytes()
+        assert pub.publish(data, type=n & 0xFFFF, width=1, height=2)
+        f = sub.receive(timeout=0.5)
+        assert f is not None and len(f.data) == n and f.data == data and f.type == n & 0xFFFF
+    assert sub.receive(timeout=0) is None
+
+
+def test_inline_unused_tail_stays_zero(topic):
+    """The publisher no longer clears the whole Blob per message, only what the previous one wrote past the new size:
+    the bytes after `size` are still zero (the checksum covers the whole Blob, the C++ side computes it the same)."""
+    import mmap
+    import struct
+
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    sub = fastmq.Subscriber(topic, max_size=64, capacity=4)
+    msgs = [b"a" * 64, b"bbb", b"", b"c" * 63, b"d"]
+    for i, m in enumerate(msgs):
+        assert pub.publish(m, type=i, timestamp_ns=1000 + i)
+        got = sub.receive(timeout=0.1)
+        assert got.data == m and got.type == i
+    fd = os.open("/dev/shm/" + topic, os.O_RDONLY)
+    mm = mmap.mmap(fd, os.fstat(fd).st_size, prot=mmap.PROT_READ)
+    os.close(fd)
+    try:
+        for i, m in enumerate(msgs[1:], start=1):  # slots 1..3 and 0 (the last message overwrote slot 0)
+            off = 192 + 128 * (i % 4)  # header, write_idx and read_idx lines; slots of 128 bytes
+            _, checksum = struct.unpack_from("<QI", mm, off)
+            blob = bytes(mm[off + 16:off + 16 + 16 + 64])
+            assert struct.unpack_from("<IIQ", blob) == (len(m), i, 1000 + i)
+            assert blob[16:16 + len(m)] == m and blob[16 + len(m):] == bytes(64 - len(m))
+            assert checksum == _crc32c(blob)
+    finally:
+        mm.close()
+
+
+def _crashing_publisher(topic):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    pub.publish(b"before")
+    time.sleep(0.3)
+    os.kill(os.getpid(), 9)  # no destructor: the segment keeps this pid as its writer
+
+
+def test_crashed_publisher_is_followed(topic):
+    """The liveness check is rate-limited (no kill() per receive): a crashed publisher (its pid left in the segment)
+    is still seen, and its replacement on a fresh segment followed."""
+    p = mp.get_context("spawn").Process(target=_crashing_publisher, args=(topic,))
+    p.start()
+    sub = fastmq.Subscriber(topic, max_size=64, capacity=4)
+    msg = sub.receive(timeout=10.0)
+    assert msg is not None and msg.data == b"before"
+    p.join(10)
+    assert p.exitcode == -9
+    t = time.monotonic()
+    while sub.publisher_alive and time.monotonic() - t < 1.0:
+        time.sleep(0.005)
+    assert not sub.publisher_alive and sub.receive(timeout=0.05) is None
+    fastmq.unlink(topic)
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    assert pub.publish(b"after")
+    msg = sub.receive(timeout=0.5)
+    assert msg is not None and msg.data == b"after" and sub.attaches == 2
