@@ -12,9 +12,11 @@ A zero-dependency, header-only C++17 lock-free POSIX shared memory (`shm_open` /
 
 * **Lock-Free & Deadlock-Immune**: Uses `std::atomic` (`acquire`/`release`) and atomic sequence state machines (`seq` odd/even commit stamps) instead of OS mutexes—a producer crashing mid-write via `SIGKILL` can never deadlock a subscriber.
 * **Automatic Crash Detection & Recovery**: Verifies producer liveness (`kill(pid, 0)`), detects uncommitted/torn writes left by crashed processes, repairs dirty slots automatically, and supports seamless producer takeover.
-* **Hardware-Accelerated CRC32C**: Uses native CPU intrinsics (`_mm_crc32_u64` via `-msse4.2` on x86_64 and `__crc32cd` on ARM64) for sub-microsecond payload and descriptor integrity verification.
+* **Hardware-Accelerated CRC32C**: Uses native CPU intrinsics (`_mm_crc32_u64` via `-msse4.2` on x86_64 and `__crc32cd` on ARM64) for sub-microsecond payload and descriptor integrity verification. Without them a bitwise CRC32C (Castagnoli, `0x82F63B78`) computes the same values, so builds with and without hardware CRC interoperate (CTest `Checksum.CRC32C`).
 * **Adaptive Polling & Backpressure**: Configurable `BusySpin`, `Hybrid` (spin-then-sleep), and `NonBlocking` wait policies, plus producer-side ring/arena backpressure protection.
 * **RAII Resource Management**: Automatic `munmap()` cleanup via `std::unique_ptr` custom deleters and optional `shm_unlink()` on clean exit.
+* **Private Segments**: Segments are created with mode `0600`, and an existing segment is used only if it belongs to the process's effective user (another user's segment, or a `0666` one left by another user, throws `std::runtime_error`). Processes sharing a topic must run as the same user.
+* **One Publisher per Topic**: Ownership is taken with an atomic compare-and-swap on the segment's `writer_pid`, so of two publishers starting together exactly one wins. A second publisher is refused (`std::runtime_error`) while another live process owns the topic, and also when the same process already has one.
 
 ---
 
@@ -206,9 +208,21 @@ f = view.receive(timeout=0.1)                             # or a copy: a Frame (
 - Both ends of a topic must use the same sizes. The binding checks the segment's size before mapping it and raises
   `ValueError` on a mismatch (the C++ core would map past the end of the file). `fastmq.unlink(topic)` removes a
   stale segment.
-- One publisher and one subscriber per topic (single producer, single consumer). A second publisher in another
-  live process is refused (`RuntimeError`).
+- One publisher and one subscriber per topic (single producer, single consumer). A second publisher is refused
+  (`RuntimeError`) while another live process owns the topic, and also in the same process (two
+  `fastmq.Publisher(topic)` objects): delete the first one before making another. A publisher stays alive while a
+  `ClaimedFrame` or a buffer of it does.
+- Segments are private to their user (mode `0600`); a segment owned by another user is refused (`RuntimeError`).
 - `policy`: `WaitPolicy.Hybrid` (default), `BusySpin` or `NonBlocking`. Blocking calls release the GIL.
+- **Threads:** each object has a lock around its native calls, so one object can be used from several threads (its
+  calls run one at a time). The GIL is released before the lock is taken.
+- **Claims:** `ArenaPublisher.claim()` returns a `ClaimedFrame`; only one claim is open at a time. Another `claim()`
+  or `publish()` while one is open raises `RuntimeError` (it used to overwrite the open claim's descriptor). Publish a
+  frame once; a frame dropped without `publish()` gives its claim up.
+- **`receive_into` callbacks:** the frame is consumed when the callback returns, also when it raises: the exception
+  propagates to the caller and the frame is not delivered again (re-delivering would loop forever on a frame the
+  callback cannot handle). Use `receive()` (a copy) if a frame must survive a failed handler. The callback must not
+  call its own subscriber (that raises `RuntimeError`).
 - A checksum or sequence failure raises `fastmq.CorruptedError`.
 - **Talking to C++:** a Python message is a `fastmq::Blob<max_size>` (`include/fastmq/fastmq_blob.hpp`: a 16-byte
   header of size, type and timestamp, then the data). `fastmq::InlinePublisher<fastmq::Blob<256>, 64>` in C++ is
@@ -246,5 +260,6 @@ fastmq/
 └── tests/
     ├── cross_proc_imu.cpp           # Cross-process 1000 Hz IMU latency & CPU benchmark
     ├── cross_proc_lidar.cpp         # Cross-process 30 Hz 1.2 MB zero-copy benchmark
+    ├── crc32c_check.cpp             # CRC32C: hardware path == software reference
     └── run_xproc_test.cmake         # Multi-process CTest runner
 ```

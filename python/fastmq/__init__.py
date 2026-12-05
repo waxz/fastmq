@@ -18,7 +18,9 @@ Large frames (images, point clouds) through an ArenaRing, copied or zero-copy:
     frame = sub.receive(timeout=0.1)                                    # a copy (Frame), or
     sub.receive_into(lambda info, view: process(np.frombuffer(view, np.uint8)))  # zero-copy, view valid in the call
 
-A topic has one publisher and one subscriber (single producer, single consumer). Both ends must use the same sizes;
+A topic has one publisher and one subscriber (single producer, single consumer); a second publisher, in another
+process or this one, raises RuntimeError. Segments are private to their user. Each object may be used from several
+threads (its calls are serialised). Both ends must use the same sizes;
 a mismatch raises ValueError instead of crashing. Timestamps are CLOCK_MONOTONIC nanoseconds (time.monotonic_ns()).
 A C++ node talks to a Python one with fastmq::Blob<max_size> as its message type (include/fastmq/fastmq_blob.hpp):
 InlinePublisher<fastmq::Blob<256>, 64> is Publisher(max_size=256, capacity=64).

@@ -98,6 +98,11 @@ if(FASTMQ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     add_fastmq_executable(recovery_write tests/recovery_write.cpp)
     add_fastmq_executable(xproc_imu      tests/cross_proc_imu.cpp)
     add_fastmq_executable(xproc_lidar    tests/cross_proc_lidar.cpp)
+    add_fastmq_executable(crc32c_check   tests/crc32c_check.cpp)
+
+    # CRC32C: the hardware path equals the software reference (and the reference is Castagnoli's CRC32C)
+    add_test(NAME Checksum.CRC32C COMMAND crc32c_check)
+    set_tests_properties(Checksum.CRC32C PROPERTIES TIMEOUT 5)
 
     # --------------------------------------------------------------------------
     # Test Suite A: Crash Recovery Lifecycle (Sequential Steps)

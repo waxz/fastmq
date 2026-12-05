@@ -8,6 +8,13 @@
 // sizeof(Ring) bytes without checking, so a mismatch (different sizes than the publisher's, or a stale segment)
 // would read past the end of the file (SIGBUS) instead of failing.
 // Blocking calls release the GIL.
+//
+// Thread safety: each Python object (Publisher, Subscriber, ArenaPublisher, ArenaSubscriber) has a lock held around
+// its native work, so one object may be used from several threads (the calls on it are serialised). The GIL is always
+// released before the lock is taken, never the other way round, so a thread holding a lock never waits for a thread
+// that holds the GIL while waiting for that lock. receive_into's callback takes the GIL back inside the locked region
+// (lock, then GIL: the same order); a callback that calls back into its own subscriber raises RuntimeError rather than
+// deadlocking.
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>  // std::optional -> None
@@ -18,6 +25,8 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -45,6 +54,41 @@ std::string shm_name(const std::string& topic) {
     return topic[0] == '/' ? topic : "/" + topic;
 }
 
+// A binding object's lock: a mutex that knows its holder, so a re-entrant call (receive_into's callback calling its
+// own subscriber) raises instead of deadlocking. Taken through Locked (GIL released first).
+class ObjLock {
+public:
+    void lock() {
+        if (mine()) throw std::runtime_error("fastmq: re-entrant call on the same object (from its receive_into callback?)");
+        m_.lock();
+        holder_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    }
+    void unlock() {
+        holder_.store(std::thread::id(), std::memory_order_relaxed);
+        m_.unlock();
+    }
+    bool try_lock() {
+        if (!m_.try_lock()) return false;
+        holder_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        return true;
+    }
+    bool mine() const { return holder_.load(std::memory_order_relaxed) == std::this_thread::get_id(); }
+
+private:
+    std::mutex m_;
+    std::atomic<std::thread::id> holder_{};
+};
+
+// Releases the GIL, then takes the lock; on leaving, lets the lock go, then takes the GIL back. Needs the GIL held.
+class Locked {
+public:
+    explicit Locked(ObjLock& l) : lk_(l) {}
+
+private:
+    py::gil_scoped_release nogil_;  // first: released before the lock is taken, re-acquired after it is let go
+    std::unique_lock<ObjLock> lk_;
+};
+
 uint64_t now_ns() {
     return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
@@ -69,13 +113,17 @@ struct SegInfo {
     long long size = -1;  // -1: no segment
     unsigned long long ino = 0;
     long long ctime_ns = 0;
+    bool denied = false;  // exists, but another user's (shm_open: EACCES)
     bool same(const SegInfo& o) const { return ino == o.ino && ctime_ns == o.ctime_ns; }
 };
 
 SegInfo segment_info(const std::string& name) {
     SegInfo out;
     int fd = shm_open(name.c_str(), O_RDONLY, 0);
-    if (fd < 0) return out;
+    if (fd < 0) {
+        out.denied = errno == EACCES;
+        return out;
+    }
     struct stat st {};
     if (fstat(fd, &st) == 0) {
         out.size = static_cast<long long>(st.st_size);
@@ -91,7 +139,9 @@ SegInfo segment_info(const std::string& name) {
 //  - attached, its publisher gone (closed or crashed) and the topic now another segment (the publisher started
 //    over): the old one is let go and the new one attached
 //  - attached, publisher gone, same segment: stays (a publisher that takes the segment over makes it alive again)
+//  - a segment that exists but is not initialised yet (its publisher still creating it): not attached yet either
 // The size check runs at every attach: the wrong sizes raise ValueError rather than map past the segment's end.
+// Not thread-safe: its owner calls it under the owner's lock.
 template <typename Base>
 class Attachment {
 public:
@@ -107,8 +157,13 @@ public:
             impl_.reset();  // its publisher gone and the segment replaced (or removed)
         }
         SegInfo now = segment_info(name_);
+        if (now.denied) throw std::runtime_error("fastmq: permission denied on " + name_ + ": another user's segment");
         if (now.size <= 0) return nullptr;  // none yet (or being created)
-        impl_ = make_();
+        try {
+            impl_ = make_();
+        } catch (const fastmq::SegmentNotReady&) {
+            return nullptr;  // its publisher has not finished creating it: try again at the next call
+        }
         seg_ = now;
         ++attaches_;
         return impl_.get();
@@ -285,7 +340,7 @@ public:
         const size_t n = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
         if (info.ndim > 1 && !contiguous(info)) throw std::invalid_argument("fastmq: the buffer must be C-contiguous");
         const auto* p = static_cast<const uint8_t*>(info.ptr);
-        py::gil_scoped_release nogil;
+        Locked lock(lock_);
         return impl_->publish(p, n, type, timestamp_ns, timeout);
     }
 
@@ -305,6 +360,7 @@ public:
 private:
     std::string topic_;
     std::unique_ptr<PubBase> impl_;
+    ObjLock lock_;  // around impl_->publish (it shares one message buffer, and the ring has one writer)
 };
 
 class Subscriber {
@@ -349,7 +405,7 @@ public:
         uint64_t ts = 0;
         bool got;
         {
-            py::gil_scoped_release nogil;
+            Locked lock(lock_);
             got = with_reconnect(link_, timeout, [&](SubBase* b, double slice) { return b->receive(out, type, ts, slice); });
         }
         if (!got) return std::nullopt;
@@ -357,23 +413,31 @@ public:
     }
 
     bool wait_for_publisher(double timeout) {
-        py::gil_scoped_release nogil;
+        Locked lock(lock_);
         return wait(timeout);
     }
     const std::string& topic() const { return topic_; }
     size_t max_size() const { return max_size_; }
     size_t capacity() const { return capacity_; }
     bool publisher_alive() {
+        Locked lock(lock_);
         SubBase* b = link_.get();
         return b && b->publisher_alive();
     }
-    bool attached() { return link_.get() != nullptr; }
-    size_t attaches() const { return link_.attaches(); }
+    bool attached() {
+        Locked lock(lock_);
+        return link_.get() != nullptr;
+    }
+    size_t attaches() {
+        Locked lock(lock_);
+        return link_.attaches();
+    }
 
 private:
     std::string topic_;
     size_t max_size_, capacity_;
     Attachment<SubBase> link_;
+    ObjLock lock_;  // around everything that uses link_ (get() may replace the attachment)
 };
 
 // ---- arena (large frames) -----------------------------------------------------------------------------------------
@@ -398,10 +462,15 @@ struct FrameInfo {
     uint64_t timestamp_ns;
 };
 
+// One claim open at a time: the core keeps a single claimed slot. Each claim gets a generation number, and only the
+// open claim's generation can publish, so a stale ClaimedFrame cannot publish another claim's descriptor.
 struct ArenaPubBase {
+    ObjLock lock;  // the publisher's lock, shared with its ClaimedFrames: held around everything below
     virtual ~ArenaPubBase() = default;
-    virtual uint8_t* claim(size_t n) = 0;  // nullptr: no room (backpressure); one claim open at a time
-    virtual void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) = 0;
+    // nullptr: no room (backpressure); throws while another claim is open
+    virtual uint8_t* claim(size_t n, uint64_t& gen) = 0;
+    virtual void commit(uint64_t gen, uint32_t type, uint32_t w, uint32_t h, uint64_t ts) = 0;  // throws if not open
+    virtual void abandon(uint64_t gen) = 0;  // that claim, if open, is dropped unpublished
     virtual size_t capacity() const = 0;
     virtual size_t arena_bytes() const = 0;
 };
@@ -420,16 +489,27 @@ struct APub final : ArenaPubBase {
     fastmq::ArenaPublisher<C, B> pub;
     typename fastmq::ArenaPublisher<C, B>::ClaimedFrame frame{};
     bool open = false;
+    uint64_t gen_open = 0;  // the open claim's generation (claims count from 1)
 
     APub(const std::string& name, fastmq::NodeOptions o) : pub(name, o) {}
-    uint8_t* claim(size_t n) override {
-        open = pub.try_claim(n, frame);
-        return open ? frame.payload_ptr : nullptr;
+    uint8_t* claim(size_t n, uint64_t& gen) override {
+        if (open) {
+            throw std::runtime_error("fastmq: a claimed frame is still open: publish it (or drop it) before claiming "
+                                     "or publishing another");
+        }
+        if (!pub.try_claim(n, frame)) return nullptr;
+        open = true;
+        gen = ++gen_open;
+        return frame.payload_ptr;
     }
-    void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) override {
-        if (!open) throw std::logic_error("fastmq: no claimed frame to publish");
+    void commit(uint64_t gen, uint32_t type, uint32_t w, uint32_t h, uint64_t ts) override {
+        if (!open || gen != gen_open) throw std::runtime_error("fastmq: this frame's claim is no longer open");
         pub.publish(frame, type, w, h, ts ? ts : now_ns());
         open = false;
+    }
+    // the core's claim only marked the next slot dirty, without advancing write_idx: the next claim reuses it
+    void abandon(uint64_t gen) override {
+        if (open && gen == gen_open) open = false;
     }
     size_t capacity() const override { return C; }
     size_t arena_bytes() const override { return B; }
@@ -478,25 +558,57 @@ auto pick_arena(size_t cap, size_t mb, List<Cs...>, const std::string& name, con
     return out;
 }
 
-// a frame claimed in the arena: fill .buffer, then publish(); writing after publish() is an error the core cannot see
+// a frame claimed in the arena: fill .buffer, then publish(); writing after publish() is an error the core cannot see.
+// Dropped unpublished, its claim is abandoned (the next claim() reuses the space).
 class ClaimedFrame {
 public:
-    ClaimedFrame(std::shared_ptr<ArenaPubBase> owner, uint8_t* ptr, size_t n) : owner_(std::move(owner)), ptr_(ptr), n_(n) {}
+    ClaimedFrame(std::shared_ptr<ArenaPubBase> owner, uint8_t* ptr, size_t n, uint64_t gen)
+        : owner_(std::move(owner)), ptr_(ptr), n_(n), gen_(gen) {}
+    ClaimedFrame(ClaimedFrame&& o) noexcept : owner_(std::move(o.owner_)), ptr_(o.ptr_), n_(o.n_), gen_(o.gen_) { o.ptr_ = nullptr; }
+    ClaimedFrame(const ClaimedFrame&) = delete;
+    ClaimedFrame& operator=(const ClaimedFrame&) = delete;
+    ClaimedFrame& operator=(ClaimedFrame&&) = delete;
+    ~ClaimedFrame() {
+        if (!ptr_ || !owner_) return;
+        ObjLock& l = owner_->lock;
+        if (l.mine()) {  // (not reached: no Python code runs under a publisher's lock)
+            owner_->abandon(gen_);
+            return;
+        }
+        if (!l.try_lock()) {  // GIL first, then the lock
+            if (PyGILState_Check()) {
+                py::gil_scoped_release nogil;
+                l.lock();
+            } else {
+                l.lock();
+            }
+        }
+        owner_->abandon(gen_);
+        l.unlock();
+    }
+
     py::memoryview buffer() {
-        if (!ptr_) throw std::logic_error("fastmq: this frame was published");
-        return shared_view(owner_, ptr_, n_, /*readonly=*/false);
+        uint8_t* p;
+        {
+            Locked lock(owner_->lock);
+            p = ptr_;
+        }
+        if (!p) throw std::runtime_error("fastmq: this frame was published");
+        return shared_view(owner_, p, n_, /*readonly=*/false);
     }
     void publish(uint32_t type, uint32_t width, uint32_t height, uint64_t timestamp_ns) {
-        if (!ptr_) throw std::logic_error("fastmq: this frame was already published");
-        owner_->commit(type, width, height, timestamp_ns);
+        Locked lock(owner_->lock);
+        if (!ptr_) throw std::runtime_error("fastmq: this frame was already published");
+        owner_->commit(gen_, type, width, height, timestamp_ns);
         ptr_ = nullptr;
     }
     size_t size() const { return n_; }
 
 private:
     std::shared_ptr<ArenaPubBase> owner_;  // the publisher's mapping: alive while this frame or a view of it is
-    uint8_t* ptr_;
+    uint8_t* ptr_;                         // nullptr: published (guarded by owner_->lock)
     size_t n_;
+    uint64_t gen_;                         // its claim's generation
 };
 
 class ArenaPublisher {
@@ -512,22 +624,27 @@ public:
         if (info.ndim > 1 && !Publisher::contiguous(info)) throw std::invalid_argument("fastmq: the buffer must be C-contiguous");
         const size_t n = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
         const auto* src = static_cast<const uint8_t*>(info.ptr);
-        py::gil_scoped_release nogil;
-        uint8_t* dst = impl_->claim(n);
+        Locked lock(impl_->lock);
+        uint64_t gen = 0;
+        uint8_t* dst = impl_->claim(n, gen);
         if (!dst) return false;
         std::memcpy(dst, src, n);
-        impl_->commit(type, width, height, timestamp_ns);
+        impl_->commit(gen, type, width, height, timestamp_ns);
         return true;
     }
 
-    // zero-copy: a writable buffer in the shared arena, or None when there is no room
+    // zero-copy: a writable buffer in the shared arena, or None when there is no room; raises while a claim is open
     std::optional<ClaimedFrame> claim(size_t n) {
-        uint8_t* p = impl_->claim(n);
+        uint8_t* p;
+        uint64_t gen = 0;
+        {
+            Locked lock(impl_->lock);
+            p = impl_->claim(n, gen);
+        }
         if (!p) return std::nullopt;
-        return ClaimedFrame(impl_, p, n);
+        return ClaimedFrame(impl_, p, n, gen);
     }
 
-    void commit(uint32_t type, uint32_t w, uint32_t h, uint64_t ts) { impl_->commit(type, w, h, ts); }
     const std::string& topic() const { return topic_; }
     size_t capacity() const { return impl_->capacity(); }
     size_t arena_bytes() const { return impl_->arena_bytes(); }
@@ -581,7 +698,7 @@ public:
         FrameInfo fi{};
         bool got;
         {
-            py::gil_scoped_release nogil;
+            Locked lock(lock_);
             got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
                 return b->receive([&](const FrameInfo& f, const uint8_t* p) {
                     fi = f;
@@ -593,12 +710,15 @@ public:
         return out;
     }
 
-    // zero-copy: callback(frame_info, memoryview) with the frame in the shared arena, valid only during the call
+    // zero-copy: callback(frame_info, memoryview) with the frame in the shared arena, valid only during the call.
+    // The frame is released when the callback returns, also when it raises (the error is re-raised here): delivering
+    // it again would loop forever on a frame the callback cannot handle.
+    // Locking: the callback runs under this subscriber's lock with the GIL re-taken (lock, then GIL).
     bool receive_into(const py::function& callback, double timeout) {
         std::exception_ptr err;
         bool got;
         {
-            py::gil_scoped_release nogil;
+            Locked lock(lock_);
             got = with_reconnect(link_, timeout, [&](ArenaSubBase* b, double slice) {
                 std::shared_ptr<ArenaSubBase> keep = link_.shared();  // == b: the mapping the view points into
                 return b->receive([&](const FrameInfo& f, const uint8_t* p) {
@@ -624,23 +744,31 @@ public:
     }
 
     bool wait_for_publisher(double timeout) {
-        py::gil_scoped_release nogil;
+        Locked lock(lock_);
         return wait(timeout);
     }
     const std::string& topic() const { return topic_; }
     size_t capacity() const { return capacity_; }
     size_t arena_bytes() const { return arena_mb_ * MB; }
     bool publisher_alive() {
+        Locked lock(lock_);
         ArenaSubBase* b = link_.get();
         return b && b->publisher_alive();
     }
-    bool attached() { return link_.get() != nullptr; }
-    size_t attaches() const { return link_.attaches(); }
+    bool attached() {
+        Locked lock(lock_);
+        return link_.get() != nullptr;
+    }
+    size_t attaches() {
+        Locked lock(lock_);
+        return link_.attaches();
+    }
 
 private:
     std::string topic_;
     size_t capacity_, arena_mb_;
     Attachment<ArenaSubBase> link_;
+    ObjLock lock_;  // around everything that uses link_; held during receive_into's callback
 };
 
 }  // namespace
@@ -681,7 +809,9 @@ PYBIND11_MODULE(_fastmq, m) {
                    ", t " + std::to_string(x.timestamp_ns) + " ns>";
         });
 
-    py::class_<Publisher>(m, "Publisher")
+    py::class_<Publisher>(m, "Publisher",
+        "Writes a topic (creating it, private to this user). One publisher per topic: another live one, in another "
+        "process or in this one, raises RuntimeError.")
         .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, bool>(), py::arg("topic"),
              py::arg("max_size") = 256, py::arg("capacity") = 64, py::arg("policy") = fastmq::WaitPolicy::Hybrid,
              py::arg("sleep") = 100e-6, py::arg("unlink_on_exit") = false)
@@ -721,20 +851,24 @@ PYBIND11_MODULE(_fastmq, m) {
                                    {static_cast<py::ssize_t>(b.n)}, {static_cast<py::ssize_t>(1)}, b.readonly);
         });
 
-    py::class_<ClaimedFrame>(m, "ClaimedFrame")
+    py::class_<ClaimedFrame>(m, "ClaimedFrame",
+        "A frame claimed in the arena: fill .buffer, then .publish() once. Only one claim is open at a time; a frame "
+        "dropped unpublished gives its claim up.")
         .def_property_readonly("buffer", &ClaimedFrame::buffer, "A writable memoryview into the shared arena.")
         .def_property_readonly("size", &ClaimedFrame::size)
         .def("publish", &ClaimedFrame::publish, py::arg("type") = 0, py::arg("width") = 0, py::arg("height") = 0,
              py::arg("timestamp_ns") = 0);
 
-    py::class_<ArenaPublisher>(m, "ArenaPublisher")
+    py::class_<ArenaPublisher>(m, "ArenaPublisher", "Writes frames; one publisher per topic, as Publisher.")
         .def(py::init<const std::string&, size_t, size_t, bool>(), py::arg("topic"), py::arg("capacity") = 16,
              py::arg("arena_mb") = 64, py::arg("unlink_on_exit") = false)
         .def("publish", &ArenaPublisher::publish, py::arg("data"), py::arg("type") = 0, py::arg("width") = 0,
              py::arg("height") = 0, py::arg("timestamp_ns") = 0,
              "Copy `data` into the arena and publish it; False when the ring or the arena is full.")
         .def("claim", &ArenaPublisher::claim, py::arg("size"), py::keep_alive<0, 1>(),
-             "Zero-copy: a ClaimedFrame of `size` bytes in the arena (fill .buffer, then .publish()), or None.")
+             "Zero-copy: a ClaimedFrame of `size` bytes in the arena (fill .buffer, then .publish()), or None when "
+             "there is no room. Raises RuntimeError while another claimed frame is open (publish or drop it first); "
+             "publish() raises then too.")
         .def_property_readonly("topic", &ArenaPublisher::topic)
         .def_property_readonly("capacity", &ArenaPublisher::capacity)
         .def_property_readonly("arena_bytes", &ArenaPublisher::arena_bytes);
@@ -761,7 +895,9 @@ PYBIND11_MODULE(_fastmq, m) {
         .def("receive", &ArenaSubscriber::receive, py::arg("timeout") = 1.0, "A copy of the next frame, or None.")
         .def("receive_into", &ArenaSubscriber::receive_into, py::arg("callback"), py::arg("timeout") = 1.0,
              "Zero-copy: callback(info: dict, data: memoryview) with the next frame in the arena; the view is "
-             "released when the callback returns. False if nothing came in time.")
+             "released when the callback returns. False if nothing came in time. The frame is consumed even if the "
+             "callback raises (the exception propagates; the frame is not delivered again). The callback must not "
+             "call this subscriber (RuntimeError).")
         .def_property_readonly("topic", &ArenaSubscriber::topic)
         .def_property_readonly("capacity", &ArenaSubscriber::capacity)
         .def_property_readonly("arena_bytes", &ArenaSubscriber::arena_bytes)

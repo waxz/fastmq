@@ -26,12 +26,12 @@ public:
             throw std::runtime_error("[fastmq] Failed to open/create InlinePublisher topic: " + topic_);
         }
 
+        // Claim producer ownership atomically (refused if another live publisher, or one in this process, has it),
+        // then repair what a crashed previous writer left.
+        claim_writer(*ring_, topic_);
         if (!created) {
             recover_from_previous_writer();
         }
-
-        // Claim active producer ownership
-        ring_->writer_pid.store(getpid(), std::memory_order_release);
     }
 
     ~InlinePublisher() {
@@ -61,13 +61,7 @@ public:
     }
 
 private:
-    void recover_from_previous_writer() {
-        pid_t prev_pid = ring_->writer_pid.load(std::memory_order_acquire);
-        if (prev_pid != 0 && prev_pid != getpid() && is_process_alive(prev_pid)) {
-            throw std::runtime_error("[fastmq] Active publisher PID " + std::to_string(prev_pid) +
-                                     " already owns topic: " + topic_);
-        }
-
+    void recover_from_previous_writer() {  // called as the owner (claim_writer)
         if (ring_->has_torn_write()) {
             const uint64_t w_idx = ring_->write_idx.load(std::memory_order_relaxed);
             RingSlot<MsgT>& dirty_slot = ring_->slots[w_idx & (Capacity - 1)];
@@ -99,10 +93,10 @@ public:
             throw std::runtime_error("[fastmq] Failed to open/create ArenaPublisher topic: " + topic_);
         }
 
+        claim_writer(*ring_, topic_);
         if (!created) {
             recover_from_previous_writer();
         }
-        ring_->writer_pid.store(getpid(), std::memory_order_release);
     }
 
     ~ArenaPublisher() {
@@ -130,13 +124,7 @@ public:
     }
 
 private:
-    void recover_from_previous_writer() {
-        pid_t prev_pid = ring_->writer_pid.load(std::memory_order_acquire);
-        if (prev_pid != 0 && prev_pid != getpid() && is_process_alive(prev_pid)) {
-            throw std::runtime_error("[fastmq] Active ArenaPublisher PID " + std::to_string(prev_pid) +
-                                     " already owns topic: " + topic_);
-        }
-
+    void recover_from_previous_writer() {  // called as the owner (claim_writer)
         if (ring_->has_torn_write()) {
             const uint64_t w_idx = ring_->write_idx.load(std::memory_order_relaxed);
             RingSlot<FrameDescriptor>& dirty_slot = ring_->slots[w_idx & (Capacity - 1)];

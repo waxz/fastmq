@@ -239,8 +239,6 @@ fd = os.open("/dev/shm/" + T.lstrip("/"), os.O_RDWR); m = mmap.mmap(fd, 4096); o
 def test_corrupt_arena_header_is_not_trusted(topic):
     """Offsets and lengths in shared memory are untrusted: a huge write cursor (publisher) or a descriptor whose
     offset + length overflows (subscriber) used to write or read outside the mapping."""
-    if not crc_is_crc32c():
-        pytest.skip("this build's CRC is not CRC32C (no SSE4.2)")
     pub = _run(_CRAFT.format(topic=topic) + """
 struct.pack_into("<Q", m, 80, 2**64 - 524288); m.close()   # arena_write_cursor
 p = fastmq.ArenaPublisher(T, capacity=4, arena_mb=1)
@@ -265,7 +263,260 @@ print("ok")
     assert sub.returncode == 0 and sub.stdout.strip() == "ok", sub.stderr
 
 
-def crc_is_crc32c() -> bool:
-    import platform
+def _crc32c(b: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for x in b:
+        crc ^= x
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 & -(crc & 1))
+    return crc ^ 0xFFFFFFFF
 
-    return platform.machine() in ("x86_64", "AMD64", "aarch64", "arm64")
+
+def test_checksum_is_crc32c(topic):
+    """The descriptor checksum the publisher writes (hardware CRC here) is CRC32C over the descriptor's bytes, as the
+    software fallback computes it (it used CRC32's polynomial: builds with and without SSE4.2 disagreed)."""
+    import mmap
+    import struct
+
+    assert _crc32c(b"123456789") == 0xE3069283
+    pub = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+    assert pub.publish(b"q" * 1000, type=5, width=7, height=9, timestamp_ns=123456789)
+    fd = os.open("/dev/shm/" + topic, os.O_RDONLY)
+    m = mmap.mmap(fd, 4096, prot=mmap.PROT_READ)
+    os.close(fd)
+    seq, checksum = struct.unpack_from("<QI", m, 256)  # slot 0
+    desc = bytes(m[256 + 16:256 + 48])
+    m.close()
+    assert seq == 2 and struct.unpack("<QIIIIQ", desc) == (0, 1000, 5, 7, 9, 123456789)
+    assert checksum == _crc32c(desc)
+
+
+def test_segments_are_private_to_their_user(topic):
+    """Segments are created 0600 (they were 0666: any local user could read and forge messages)."""
+    fastmq.Publisher(topic, max_size=64, capacity=4)
+    assert os.stat("/dev/shm/" + topic).st_mode & 0o777 == 0o600
+    fastmq.unlink(topic)
+    fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+    assert os.stat("/dev/shm/" + topic).st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="needs root to give a segment to another user")
+def test_another_users_segment_is_refused(topic):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    os.chown("/dev/shm/" + topic, 65534, 65534)
+    with pytest.raises(RuntimeError, match="owned by uid 65534"):
+        fastmq.Subscriber(topic, max_size=64, capacity=4).receive(0.1)
+    del pub
+
+
+def test_one_publisher_per_topic_in_a_process(topic):
+    """A second publisher on the same topic in the same process is refused (it passed: two writers on one ring)."""
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    with pytest.raises(RuntimeError, match="already has a publisher"):
+        fastmq.Publisher(topic, max_size=64, capacity=4)
+    assert pub.publish(b"still mine", timeout=0)
+    del pub
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)  # the first one gone: taken over
+    assert pub.publish(b"x", timeout=0)
+    a = topic + "_a"
+    fastmq.unlink(a)
+    try:
+        apub = fastmq.ArenaPublisher(a, capacity=4, arena_mb=1)
+        with pytest.raises(RuntimeError, match="already has a publisher"):
+            fastmq.ArenaPublisher(a, capacity=4, arena_mb=1)
+        del apub
+    finally:
+        fastmq.unlink(a)
+
+
+def _racing_publisher(topic, start, q):
+    while time.monotonic() < start:
+        pass
+    try:
+        pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+        q.put("won")
+        time.sleep(1.0)  # alive while the others try
+        del pub
+    except RuntimeError as e:
+        q.put("lost" if "already owns" in str(e) else repr(e))
+
+
+def test_publishers_starting_together_one_wins(topic):
+    """Ownership is a compare-and-swap: of several processes starting at the same moment exactly one publishes."""
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)  # make the segment, then leave it ownerless
+    del pub
+    start = time.monotonic() + 1.5
+    procs = [ctx.Process(target=_racing_publisher, args=(topic, start, q)) for _ in range(6)]
+    for p in procs:
+        p.start()
+    results = [q.get(timeout=20) for _ in procs]
+    for p in procs:
+        p.join(10)
+    assert sorted(results) == ["lost"] * 5 + ["won"], results
+
+
+def test_claim_rules(topic):
+    """One claim open at a time: a second claim() (or publish()) raises instead of overwriting the first claim's
+    descriptor; a published frame cannot publish again; a dropped claim is given up."""
+    pub = fastmq.ArenaPublisher(topic, capacity=8, arena_mb=1)
+    sub = fastmq.ArenaSubscriber(topic, capacity=8, arena_mb=1)
+    c1 = pub.claim(100)
+    with pytest.raises(RuntimeError, match="still open"):
+        pub.claim(200)
+    with pytest.raises(RuntimeError, match="still open"):
+        pub.publish(b"copy")
+    c1.buffer[:] = b"1" * 100
+    c1.publish(type=1)
+    c2 = pub.claim(200)
+    c2.buffer[:] = b"2" * 200
+    with pytest.raises(RuntimeError, match="published"):
+        c1.publish(type=99)  # an older claim cannot publish the open one
+    c2.publish(type=2)
+    f1, f2 = sub.receive(0.1), sub.receive(0.1)
+    assert (f1.type, f1.data) == (1, b"1" * 100) and (f2.type, f2.data) == (2, b"2" * 200)
+    assert sub.receive(0) is None
+    c3 = pub.claim(300)
+    del c3  # dropped unpublished: its claim is given up, nothing is sent
+    assert pub.publish(b"3" * 10, type=3)
+    f3 = sub.receive(0.1)
+    assert (f3.type, f3.data) == (3, b"3" * 10) and sub.receive(0) is None
+
+
+def test_receive_into_consumes_the_frame_when_the_callback_raises(topic):
+    pub = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+    sub = fastmq.ArenaSubscriber(topic, capacity=4, arena_mb=1)
+    pub.publish(b"poison", type=1)
+    pub.publish(b"next", type=2)
+    with pytest.raises(ZeroDivisionError):
+        sub.receive_into(lambda info, view: 1 / 0, 0.1)
+    assert sub.receive(0.1).data == b"next"  # the poison frame is not delivered again
+    pub.publish(b"again")
+    with pytest.raises(RuntimeError, match="re-entrant"):  # a callback calling its own subscriber
+        sub.receive_into(lambda info, view: sub.receive(0), 0.1)
+    assert sub.receive(0) is None
+
+
+def test_one_object_from_several_threads(topic):
+    """One Publisher / Subscriber (and arena pair) used from several threads at once: every message arrives once,
+    intact (the GIL is released in the native calls, which shared one buffer and a reattachable link unguarded).
+    In a child process, so a crash fails the test."""
+    r = _run(f"""
+import threading, fastmq, numpy as np
+T = {topic!r}
+pub = fastmq.Publisher(T, max_size=4096, capacity=1024)
+sub = fastmq.Subscriber(T, max_size=4096, capacity=1024)
+N, W = 2000, 4
+def send(w):
+    for k in range(N):
+        while not pub.publish(np.full(512, w * N + k, np.int64), type=w, timeout=0.01):
+            pass
+got, lock = [], threading.Lock()
+def recv():
+    while True:
+        m = sub.receive(0.2)
+        _ = sub.publisher_alive, sub.attached, sub.attaches
+        if m is None:
+            return
+        a = np.frombuffer(m.data, np.int64)
+        assert len(a) == 512 and (a == a[0]).all() and a[0] // N == m.type, "torn message"
+        with lock:
+            got.append(int(a[0]))
+ts = [threading.Thread(target=send, args=(w,)) for w in range(W)] + [threading.Thread(target=recv) for _ in range(3)]
+for t in ts: t.start()
+for t in ts: t.join()
+assert sorted(got) == list(range(W * N)), (len(got), len(set(got)))
+
+apub = fastmq.ArenaPublisher(T + "_a", capacity=16, arena_mb=4)
+asub = fastmq.ArenaSubscriber(T + "_a", capacity=16, arena_mb=4)
+M = 1000
+def asend(w):
+    for k in range(M):
+        v = w * M + k
+        while True:
+            try:  # either raises while the other thread's claim is open
+                if w == 0:
+                    if apub.publish(np.full(4096, v, np.int32), type=v):
+                        break
+                    continue
+                c = apub.claim(4096 * 4)
+            except RuntimeError:
+                continue
+            if c is not None:
+                np.frombuffer(c.buffer, np.int32)[:] = v
+                c.publish(type=v)
+                break
+agot = []
+def arecv(zero_copy):
+    def on(info, view):
+        a = np.frombuffer(view, np.int32)
+        assert (a == info["type"]).all(), "torn frame"
+        with lock: agot.append(info["type"])
+    while True:
+        if zero_copy:
+            if not asub.receive_into(on, 0.2):
+                return
+        else:
+            f = asub.receive(0.2)
+            if f is None:
+                return
+            a = np.frombuffer(f.data, np.int32)
+            assert (a == f.type).all(), "torn frame"
+            with lock: agot.append(f.type)
+ts = [threading.Thread(target=asend, args=(w,)) for w in range(2)] + [threading.Thread(target=arecv, args=(z,)) for z in (0, 1, 1)]
+for t in ts: t.start()
+for t in ts: t.join()
+assert sorted(agot) == list(range(2 * M)), (len(agot), len(set(agot)))
+del apub, asub
+fastmq.unlink(T + "_a")
+print("ok")
+""")
+    fastmq.unlink(topic + "_a")
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stdout + r.stderr
+
+
+def test_subscriber_waits_for_an_uninitialised_segment(topic):
+    """A segment that exists but is not initialised yet (its publisher still creating it) is 'not attached yet':
+    receive() returns None and keeps trying, instead of raising."""
+    import mmap
+
+    p = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+    del p
+    fd = os.open("/dev/shm/" + topic, os.O_RDWR)
+    m = mmap.mmap(fd, 4096)
+    os.close(fd)
+    m[0:8] = bytes(8)  # magic and `initialized`: as between ftruncate and init_header
+    m.close()
+    sub = fastmq.ArenaSubscriber(topic, capacity=4, arena_mb=1)
+    assert sub.receive(0.3) is None and not sub.attached
+    fastmq.unlink(topic)
+    pub = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+    pub.publish(b"ready")
+    assert sub.receive(1.0).data == b"ready"
+
+
+def _big_arena_publisher(topic):
+    pub = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=256)
+    pub.publish(b"big" * 1000, type=1)
+    time.sleep(2.0)
+    del pub
+
+
+def test_large_arena_subscriber_attaches_during_creation(topic):
+    """A 256 MB arena's creation used to zero the whole ring (~150 ms), longer than a subscriber waits for it to be
+    initialised: receive() raised. The subscriber now starts with the publisher's process and simply gets the frame."""
+    t = time.perf_counter()
+    p = fastmq.ArenaPublisher(topic, capacity=4, arena_mb=256)
+    assert time.perf_counter() - t < 0.05  # no longer touches the arena
+    del p
+    fastmq.unlink(topic)
+    proc = mp.get_context("spawn").Process(target=_big_arena_publisher, args=(topic,))
+    proc.start()
+    try:
+        sub = fastmq.ArenaSubscriber(topic, capacity=4, arena_mb=256)
+        f = sub.receive(timeout=15.0)
+        assert f is not None and f.data == b"big" * 1000
+    finally:
+        proc.join(10)
+    assert proc.exitcode == 0

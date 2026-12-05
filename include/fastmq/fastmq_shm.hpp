@@ -13,6 +13,8 @@
 #include <new>
 #include <type_traits>
 #include <iostream>
+#include <stdexcept>
+#include <string>
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -46,18 +48,33 @@ static_assert(std::atomic<pid_t>::is_always_lock_free, "pid_t atomics must be lo
 // 1. UTILITIES: Hardware CRC32C & Process Liveness Check
 // =============================================================================
 
-template <typename T>
-inline uint32_t compute_crc32(const T& data) noexcept {
-    static_assert(std::is_trivially_copyable_v<T>, "CRC32 requires trivially copyable types");
-    const auto* p8 = reinterpret_cast<const uint8_t*>(&data);
-    size_t len = sizeof(T);
+// CRC32C (Castagnoli): init 0xFFFFFFFF, reflected polynomial 0x82F63B78, final xor 0xFFFFFFFF.
+// The software version is the reference: byte by byte, it computes exactly what the hardware paths below compute
+// (_mm_crc32_u64 / __crc32cd over little-endian 8-byte chunks are the same CRC over those 8 bytes in order, then
+// the tail byte by byte), so builds with and without SSE4.2 / ARMv8 CRC agree on every checksum.
+constexpr uint32_t CRC32C_POLY_REFLECTED = 0x82F63B78u;
 
+template <typename Byte>
+constexpr uint32_t crc32c_sw(const Byte* p, size_t len, uint32_t crc = 0xFFFFFFFFu) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint8_t>(p[i]);
+        for (int j = 0; j < 8; ++j) {
+            crc = (crc >> 1) ^ (CRC32C_POLY_REFLECTED & (0u - (crc & 1u)));
+        }
+    }
+    return crc;  // not yet inverted
+}
+
+static_assert((~crc32c_sw("123456789", 9)) == 0xE3069283u, "CRC32C check value");
+
+// CRC32C of `len` bytes, using the CPU's CRC32C instructions when the build has them.
+inline uint32_t crc32c_bytes(const void* data, size_t len) noexcept {
+    const auto* p8 = static_cast<const uint8_t*>(data);
 #if defined(__SSE4_2__)
     uint64_t crc = 0xFFFFFFFF;
     while (len >= 8) {
         uint64_t chunk;
-        std::memcpy(&chunk, p8, sizeof(uint64_t)); // Safe for 4-byte aligned structs (compiles to 1 mov)
-     
+        std::memcpy(&chunk, p8, sizeof(uint64_t));  // unaligned-safe (compiles to 1 mov)
         crc = _mm_crc32_u64(crc, chunk);
         p8 += 8;
         len -= 8;
@@ -67,7 +84,6 @@ inline uint32_t compute_crc32(const T& data) noexcept {
         --len;
     }
     return static_cast<uint32_t>(~crc);
-
 #elif defined(__ARM_FEATURE_CRC32)
     uint32_t crc = 0xFFFFFFFF;
     while (len >= 8) {
@@ -82,17 +98,15 @@ inline uint32_t compute_crc32(const T& data) noexcept {
         --len;
     }
     return ~crc;
-
 #else
-    uint32_t crc = 0xFFFFFFFF;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= p8[i];
-        for (int j = 0; j < 8; ++j) {
-            crc = (crc >> 1) ^ (0xEDB88320 & -(crc & 1));
-        }
-    }
-    return ~crc;
+    return ~crc32c_sw(p8, len);
 #endif
+}
+
+template <typename T>
+inline uint32_t compute_crc32(const T& data) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>, "CRC32 requires trivially copyable types");
+    return crc32c_bytes(&data, sizeof(T));
 }
 
 
@@ -379,13 +393,27 @@ struct ShmUnmapper {
 template <typename RingT>
 using ShmPtr = std::unique_ptr<RingT, ShmUnmapper<RingT>>;
 
+// The segment exists but its creator has not finished initialising it (or died doing so): not attached yet.
+struct SegmentNotReady : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Segments are created 0600 (owner read/write only), and an existing segment is used only if it belongs to this
+// process's effective user: another user's segment (or one left 0666 by an older build) would let that user read
+// and forge every message. A segment owned by another user throws std::runtime_error, as does permission denied.
+//
+// Returns nullptr when the segment does not exist (allow_create false) or cannot be mapped. A segment that exists
+// but stays uninitialised for ~100 ms returns nullptr and sets *out_not_ready (if given); one with a wrong magic
+// returns nullptr with an error message.
 template <typename RingT>
-inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create, bool& out_created) {
+inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create, bool& out_created,
+                                        bool* out_not_ready = nullptr) {
     out_created = false;
+    if (out_not_ready) *out_not_ready = false;
     int fd = -1;
 
     if (allow_create) {
-        fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0666);
+        fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd >= 0) {
             out_created = true;
             if (ftruncate(fd, sizeof(RingT)) == -1) {
@@ -401,8 +429,26 @@ inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create,
     }
 
     if (!out_created) {
-        fd = shm_open(shm_name, O_RDWR, 0666);
-        if (fd == -1) return nullptr;
+        fd = shm_open(shm_name, O_RDWR, 0);
+        if (fd == -1) {
+            if (errno == EACCES) {
+                throw std::runtime_error(std::string("[fastmq] Permission denied opening shared memory ") + shm_name +
+                                         ": it belongs to another user (segments are private to their owner)");
+            }
+            return nullptr;
+        }
+        struct stat st {};
+        if (fstat(fd, &st) == -1) {
+            perror("fstat");
+            close(fd);
+            return nullptr;
+        }
+        if (st.st_uid != geteuid()) {
+            close(fd);
+            throw std::runtime_error(std::string("[fastmq] Refusing shared memory ") + shm_name + " owned by uid " +
+                                     std::to_string(st.st_uid) + " (this process runs as uid " +
+                                     std::to_string(geteuid()) + "): only the owner's segments are used");
+        }
     }
 
     void* raw_ptr = mmap(nullptr, sizeof(RingT), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -416,13 +462,19 @@ inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create,
     ShmPtr<RingT> ring(nullptr);
 
     if (out_created) {
-        ring.reset(new (raw_ptr) RingT{});
+        // Default-initialise only (no `{}`): a fresh segment from ftruncate is already zero, and value-initialising
+        // would touch every page of the arena (~150 ms for 256 MB), longer than a subscriber waits for `initialized`.
+        ring.reset(new (raw_ptr) RingT);
         ring->init_header();
     } else {
         ring.reset(std::launder(reinterpret_cast<RingT*>(raw_ptr)));
         int retries = 100;
         while (!ring->initialized.load(std::memory_order_acquire) && retries-- > 0) {
             usleep(1000);
+        }
+        if (!ring->initialized.load(std::memory_order_acquire)) {
+            if (out_not_ready) *out_not_ready = true;
+            return nullptr;  // still being created (or its creator died before finishing)
         }
         if (!ring->verify_magic()) {
             std::cerr << "[fastmq] Error: Invalid shared memory magic header on " << shm_name << "\n";
@@ -431,6 +483,30 @@ inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create,
     }
 
     return ring;
+}
+
+// Makes this process the ring's single writer, atomically: two publishers starting together cannot both win.
+// Refused (std::runtime_error) while another live process owns it, and also when this process already does (a second
+// publisher object for the same topic in one process would race the first one's unsynchronised write path).
+// A dead owner's ring is taken over (pid 0: no owner).
+template <typename RingT>
+inline void claim_writer(RingT& ring, const std::string& topic) {
+    const pid_t me = getpid();
+    pid_t prev = ring.writer_pid.load(std::memory_order_acquire);
+    for (;;) {
+        if (prev == me) {
+            throw std::runtime_error("[fastmq] This process already has a publisher on topic: " + topic +
+                                     " (one publisher per topic)");
+        }
+        if (prev != 0 && is_process_alive(prev)) {
+            throw std::runtime_error("[fastmq] Active publisher PID " + std::to_string(prev) +
+                                     " already owns topic: " + topic);
+        }
+        if (ring.writer_pid.compare_exchange_strong(prev, me, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+        // lost a race: `prev` is the new owner, check it again
+    }
 }
 
 } // namespace fastmq

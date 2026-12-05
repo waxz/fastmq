@@ -23,14 +23,18 @@ public:
         : topic_(std::move(topic_name)), opts_(opts) {
         const auto deadline = std::chrono::steady_clock::now() + opts_.connect_timeout;
         bool created = false;
+        bool not_ready = false;
 
         while (std::chrono::steady_clock::now() < deadline) {
-            ring_ = open_or_create_shm<RingType>(topic_.c_str(), /*allow_create=*/false, created);
+            ring_ = open_or_create_shm<RingType>(topic_.c_str(), /*allow_create=*/false, created, &not_ready);
             if (ring_) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
         if (!ring_) {
+            if (not_ready) {  // the segment is there, its publisher still initialising it
+                throw SegmentNotReady("[fastmq] Topic not initialised yet, InlineSubscriber: " + topic_);
+            }
             throw std::runtime_error("[fastmq] Timed out connecting InlineSubscriber to topic: " + topic_);
         }
     }
@@ -100,14 +104,18 @@ public:
         : topic_(std::move(topic_name)), opts_(opts) {
         const auto deadline = std::chrono::steady_clock::now() + opts_.connect_timeout;
         bool created = false;
+        bool not_ready = false;
 
         while (std::chrono::steady_clock::now() < deadline) {
-            ring_ = open_or_create_shm<RingType>(topic_.c_str(), /*allow_create=*/false, created);
+            ring_ = open_or_create_shm<RingType>(topic_.c_str(), /*allow_create=*/false, created, &not_ready);
             if (ring_) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
         if (!ring_) {
+            if (not_ready) {  // the segment is there, its publisher still initialising it
+                throw SegmentNotReady("[fastmq] Topic not initialised yet, ArenaSubscriber: " + topic_);
+            }
             throw std::runtime_error("[fastmq] Timed out connecting ArenaSubscriber to topic: " + topic_);
         }
     }
