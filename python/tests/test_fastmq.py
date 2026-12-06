@@ -619,6 +619,31 @@ def test_crashed_publisher_is_followed(topic):
     assert msg is not None and msg.data == b"after" and sub.attaches == 2
 
 
+def _publish_then_wait(topic):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    pub.publish(b"up")
+    time.sleep(30)
+
+
+def test_liveness_held_while_alive_sees_the_exit(topic):
+    """publisher_alive verified once is then held (a pidfd on Linux): cheap to ask every loop, and the writer's death
+    is still seen at once, by the very next check."""
+    p = mp.get_context("spawn").Process(target=_publish_then_wait, args=(topic,))
+    p.start()
+    try:
+        sub = fastmq.Subscriber(topic, max_size=64, capacity=4)
+        assert sub.receive(timeout=10.0) is not None
+        assert sub.publisher_alive
+        n, t = 2000, time.perf_counter()
+        assert all(sub.publisher_alive for _ in range(n))
+        per_check = (time.perf_counter() - t) / n
+        assert per_check < 50e-6, per_check  # the full check reads /proc each time (several us); held, well under
+    finally:
+        p.kill()
+        p.join(10)
+    assert not sub.publisher_alive
+
+
 def _start_time(pid: int) -> int:
     """Field 22 (starttime) of /proc/<pid>/stat: after the last ')' (comm may contain spaces and parentheses)."""
     with open(f"/proc/{pid}/stat", "rb") as f:

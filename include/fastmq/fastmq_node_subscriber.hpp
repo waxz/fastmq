@@ -80,7 +80,8 @@ public:
         return false;
     }
 
-    bool is_publisher_alive() const noexcept { return is_writer_alive(*ring_); }  // pid and start time
+    // pid and start time; the verified writer held by a pidfd, so asking every loop is cheap (WriterWatch)
+    bool is_publisher_alive() const noexcept { return watch_.alive(*ring_); }
 
     // the writer's pid as the segment records it, without the liveness syscall (0: none; a crashed one stays)
     pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }
@@ -92,6 +93,7 @@ private:
     std::string topic_;
     NodeOptions opts_;
     ShmPtr<RingType> ring_{nullptr};
+    mutable WriterWatch watch_;
 };
 
 // =============================================================================
@@ -172,7 +174,8 @@ public:
         return false;
     }
 
-    bool is_publisher_alive() const noexcept { return is_writer_alive(*ring_); }  // pid and start time
+    // pid and start time; the verified writer held by a pidfd, so asking every loop is cheap (WriterWatch)
+    bool is_publisher_alive() const noexcept { return watch_.alive(*ring_); }
 
     // the writer's pid as the segment records it, without the liveness syscall (0: none; a crashed one stays)
     pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }
@@ -184,6 +187,7 @@ private:
     std::string topic_;
     NodeOptions opts_;
     ShmPtr<RingType> ring_{nullptr};
+    mutable WriterWatch watch_;
 };
 
 } // namespace fastmq

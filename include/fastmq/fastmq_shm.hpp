@@ -18,6 +18,8 @@
 
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -275,6 +277,62 @@ inline bool is_writer_alive(const RingT& ring) noexcept {
         pid = again;
     }
 }
+
+// is_writer_alive for a reader that asks often (every loop): the full check reads /proc/<pid>/stat, about 7 us. Once
+// the current writer has been verified, it is held by a pidfd (Linux 5.3+): then a check is two atomic loads and a
+// poll(), well under a microsecond, and a reused pid cannot fool it (the pidfd is the process, not the number). It
+// verifies again when the segment names another writer or start time, and without pidfds does the full check each
+// time. Not thread-safe: one per subscriber.
+class WriterWatch {
+public:
+    WriterWatch() = default;
+    WriterWatch(const WriterWatch&) noexcept {}  // a copy starts unverified
+    WriterWatch& operator=(const WriterWatch&) noexcept { reset(); return *this; }
+    ~WriterWatch() { reset(); }
+
+    template <typename RingT>
+    bool alive(const RingT& ring) noexcept {
+        const pid_t pid = ring.writer_pid.load(std::memory_order_acquire);
+        if (pid <= 0) return false;
+        const pid_t rec_pid = ring.writer_start_pid.load(std::memory_order_acquire);
+        const uint64_t rec = ring.writer_start_time.load(std::memory_order_acquire);
+        if (fd_ >= 0 && pid == pid_ && rec_pid == pid && rec == start_) {
+            struct pollfd p{fd_, POLLIN, 0};
+            const int r = ::poll(&p, 1, 0);
+            if (r == 0) return true;               // still running
+            if (r > 0) return false;               // exited (readable: the process is gone, whatever has its pid now)
+        }
+        reset();
+        if (rec_pid != pid) return is_writer_alive(ring);  // no start time for this writer: the plain check
+#if defined(__linux__) && defined(SYS_pidfd_open)
+        // the pidfd first, then the start time: if the pidfd's process is still running after the read, the /proc
+        // entry read was that process's, so the pidfd is the writer the segment recorded
+        const int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+        if (fd >= 0) {
+            uint64_t now = 0;
+            struct pollfd p{fd, POLLIN, 0};
+            if (process_start_time(pid, now) && now == rec && ::poll(&p, 1, 0) == 0 &&
+                ring.writer_pid.load(std::memory_order_acquire) == pid) {
+                fd_ = fd; pid_ = pid; start_ = rec;
+                return true;
+            }
+            ::close(fd);
+        }
+#endif
+        return is_writer_alive(ring);
+    }
+
+private:
+    void reset() noexcept {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+        pid_ = 0;
+        start_ = 0;
+    }
+    int fd_ = -1;
+    pid_t pid_ = 0;
+    uint64_t start_ = 0;
+};
 
 // =============================================================================
 // 2. SHARED RING SLOT TEMPLATE (No ODR conflicts, Cache-Line Aligned)
