@@ -67,15 +67,102 @@ constexpr uint32_t crc32c_sw(const Byte* p, size_t len, uint32_t crc = 0xFFFFFFF
 
 static_assert((~crc32c_sw("123456789", 9)) == 0xE3069283u, "CRC32C check value");
 
+#if defined(__SSE4_2__)
+namespace detail {
+
+// The CRC register is linear over GF(2): CRC(s, A||B) = shift(CRC(s, A), |B|) ^ CRC(0, B), where shift(c, n) is c
+// followed by n zero bytes. crc32c_3way computes three CRCs of adjacent blocks at once (independent chains keep the
+// CRC32 unit busy: one instruction issues per cycle, each takes 3) and joins them with that shift, for a fixed block
+// size: a 32x32 GF(2) matrix (the zero-byte operator to the power n), applied byte-wise through four 256-entry tables
+// (zlib's crc32_combine; Mark Adler's crc32c.c). The tables are built at compile time.
+struct Crc32cShift {
+    uint32_t t[4][256];
+    uint32_t operator()(uint32_t crc) const noexcept {
+        return t[0][crc & 0xFF] ^ t[1][(crc >> 8) & 0xFF] ^ t[2][(crc >> 16) & 0xFF] ^ t[3][crc >> 24];
+    }
+};
+
+constexpr uint32_t gf2_times(const uint32_t (&mat)[32], uint32_t vec) noexcept {
+    uint32_t sum = 0;
+    for (int i = 0; vec != 0; ++i, vec >>= 1) {
+        if (vec & 1u) sum ^= mat[i];
+    }
+    return sum;
+}
+
+constexpr Crc32cShift make_crc32c_shift(size_t zero_bytes) noexcept {
+    uint32_t op[32] = {};   // one zero byte: column i is the register 1 << i after it
+    uint32_t acc[32] = {};  // the identity, then op^zero_bytes
+    for (int i = 0; i < 32; ++i) {
+        uint32_t v = 1u << i;
+        for (int j = 0; j < 8; ++j) v = (v >> 1) ^ (CRC32C_POLY_REFLECTED & (0u - (v & 1u)));
+        op[i] = v;
+        acc[i] = 1u << i;
+    }
+    for (size_t n = zero_bytes; n != 0; n >>= 1) {  // powers of one operator commute: square-and-multiply
+        uint32_t tmp[32] = {};
+        if (n & 1u) {
+            for (int i = 0; i < 32; ++i) tmp[i] = gf2_times(op, acc[i]);
+            for (int i = 0; i < 32; ++i) acc[i] = tmp[i];
+        }
+        for (int i = 0; i < 32; ++i) tmp[i] = gf2_times(op, op[i]);
+        for (int i = 0; i < 32; ++i) op[i] = tmp[i];
+    }
+    Crc32cShift out{};
+    for (int k = 0; k < 4; ++k) {
+        for (uint32_t b = 0; b < 256; ++b) out.t[k][b] = gf2_times(acc, b << (8 * k));
+    }
+    return out;
+}
+
+constexpr size_t CRC32C_LONG = 8192;   // block of the 3-way loop for big buffers (3 x 8 KB per round)
+constexpr size_t CRC32C_SHORT = 256;   // and for the rest (3 x 256 B per round)
+inline constexpr Crc32cShift crc32c_shift_long = make_crc32c_shift(CRC32C_LONG);
+inline constexpr Crc32cShift crc32c_shift_short = make_crc32c_shift(CRC32C_SHORT);
+
+inline uint64_t crc32c_load64(const uint8_t* p) noexcept {
+    uint64_t v;
+    std::memcpy(&v, p, sizeof v);  // unaligned-safe (compiles to 1 mov)
+    return v;
+}
+
+// three blocks of `block` bytes per round while 3 * block bytes are left; returns the register (not inverted)
+inline uint32_t crc32c_3way_rounds(uint32_t crc, const uint8_t*& p, size_t& len, size_t block,
+                                   const Crc32cShift& shift) noexcept {
+    while (len >= 3 * block) {
+        uint64_t c0 = crc, c1 = 0, c2 = 0;
+        for (const uint8_t* end = p + block; p < end; p += 8) {
+            c0 = _mm_crc32_u64(c0, crc32c_load64(p));
+            c1 = _mm_crc32_u64(c1, crc32c_load64(p + block));
+            c2 = _mm_crc32_u64(c2, crc32c_load64(p + 2 * block));
+        }
+        crc = shift(static_cast<uint32_t>(c0)) ^ static_cast<uint32_t>(c1);
+        crc = shift(crc) ^ static_cast<uint32_t>(c2);
+        p += 2 * block;
+        len -= 3 * block;
+    }
+    return crc;
+}
+
+}  // namespace detail
+
+// From this many bytes (one 3 x 256 B round) the 3-way loop is used: on an i7-8700K it measured
+// 1.5x faster at 768 B and 2.8x at 64 KB than one chain (~12 GB/s -> ~33 GB/s); below, one chain is as fast.
+constexpr size_t CRC32C_3WAY_MIN = 3 * detail::CRC32C_SHORT;
+#endif
+
 // CRC32C of `len` bytes, using the CPU's CRC32C instructions when the build has them.
 inline uint32_t crc32c_bytes(const void* data, size_t len) noexcept {
     const auto* p8 = static_cast<const uint8_t*>(data);
 #if defined(__SSE4_2__)
-    uint64_t crc = 0xFFFFFFFF;
+    uint32_t crc32 = 0xFFFFFFFFu;
+    if (len >= CRC32C_3WAY_MIN) {
+        crc32 = detail::crc32c_3way_rounds(crc32, p8, len, detail::CRC32C_LONG, detail::crc32c_shift_long);
+        crc32 = detail::crc32c_3way_rounds(crc32, p8, len, detail::CRC32C_SHORT, detail::crc32c_shift_short);
+    }
+    uint64_t crc = crc32;
     while (len >= 8) {
-        uint64_t chunk;
-        std::memcpy(&chunk, p8, sizeof(uint64_t));  // unaligned-safe (compiles to 1 mov)
-        crc = _mm_crc32_u64(crc, chunk);
+        crc = _mm_crc32_u64(crc, detail::crc32c_load64(p8));
         p8 += 8;
         len -= 8;
     }
@@ -115,6 +202,80 @@ inline bool is_process_alive(pid_t pid) noexcept {
     return (kill(pid, 0) == 0 || errno == EPERM);
 }
 
+// The start time of process `pid` (Linux: field 22 `starttime` of /proc/<pid>/stat, clock ticks since boot).
+// With the pid it names one process for good: a pid is reused, a (pid, start time) pair is not. False if it cannot be
+// read (no /proc, or no such process in this PID namespace).
+inline bool process_start_time(pid_t pid, uint64_t& out) noexcept {
+    if (pid <= 0) return false;
+    char path[32];
+    std::snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(pid));
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[1024];  // pid (comm) + ~50 numeric fields: comm is at most 64 bytes, the rest well under 1 KB
+    size_t n = 0;
+    for (;;) {
+        const ssize_t r = ::read(fd, buf + n, sizeof buf - 1 - n);
+        if (r > 0 && (n += static_cast<size_t>(r)) < sizeof buf - 1) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    buf[n] = '\0';
+    // comm (field 2) may contain spaces and parentheses: the fields after it start after the LAST ')'
+    const char* p = nullptr;
+    for (size_t i = n; i-- > 0;) {
+        if (buf[i] == ')') { p = buf + i + 1; break; }
+    }
+    if (p == nullptr) return false;
+    // p is at " S ppid ...": field 3 (state) is the first after ')', so starttime (22) is the 20th
+    for (int field = 3; field < 22; ++field) {
+        while (*p == ' ') ++p;
+        if (*p == '\0') return false;
+        while (*p != ' ' && *p != '\0') ++p;
+    }
+    while (*p == ' ') ++p;
+    if (*p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    for (; *p >= '0' && *p <= '9'; ++p) v = v * 10 + static_cast<uint64_t>(*p - '0');
+    out = v;
+    return true;
+}
+
+// Is the ring's writer `pid` (as read from ring.writer_pid) still the process that claimed it?
+// kill(pid, 0) alone is not enough: a crashed writer's pid can be reused by an unrelated process (the topic would look
+// owned forever, and takeover blocked). claim_writer records the owner's start time next to the pid, tagged with that
+// pid (writer_start_pid), so the pair names one process:
+//  - not running (kill fails with ESRCH): dead;
+//  - no start time recorded for this pid (a writer built before the start time existed, the instant between the claim
+//    and the record, or no /proc): the pid check alone, as before;
+//  - recorded: alive only if the process with that pid now has the same start time. A mismatch counts only if a second
+//    read of the record still shows it, so a reader racing the record's update never takes a live writer for dead.
+template <typename RingT>
+inline bool is_writer_alive(const RingT& ring, pid_t pid) noexcept {
+    if (!is_process_alive(pid)) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (ring.writer_start_pid.load(std::memory_order_acquire) != pid) return true;  // nothing recorded for it
+        const uint64_t recorded = ring.writer_start_time.load(std::memory_order_acquire);
+        uint64_t now = 0;
+        if (!process_start_time(pid, now)) return true;  // no /proc (or gone this instant): the pid check stands
+        if (now == recorded) return true;
+        if (ring.writer_pid.load(std::memory_order_acquire) != pid) return false;  // `pid` is no longer the writer
+    }
+    return false;  // the pid's process is not the one that claimed the ring (a reused pid)
+}
+
+// Is the ring's current writer alive? (0: no writer.) Re-reads writer_pid if it changed hands during the check.
+template <typename RingT>
+inline bool is_writer_alive(const RingT& ring) noexcept {
+    pid_t pid = ring.writer_pid.load(std::memory_order_acquire);
+    for (int attempt = 0;; ++attempt) {
+        const bool alive = is_writer_alive(ring, pid);
+        const pid_t again = ring.writer_pid.load(std::memory_order_acquire);
+        if (alive || again == pid || attempt == 2) return alive;
+        pid = again;
+    }
+}
+
 // =============================================================================
 // 2. SHARED RING SLOT TEMPLATE (No ODR conflicts, Cache-Line Aligned)
 // =============================================================================
@@ -151,6 +312,11 @@ struct InlineRing {
     uint32_t magic;
     std::atomic<bool> initialized;
     std::atomic<pid_t> writer_pid;
+    // The writer's process start time (see is_writer_alive), and the pid it belongs to: written by claim_writer after
+    // it wins writer_pid. In the header's padding (offsets 12 and 16): the layout and size are those of builds without
+    // them, which leave them zero (no start time recorded) and ignore them.
+    std::atomic<pid_t> writer_start_pid;
+    std::atomic<uint64_t> writer_start_time;
 
     alignas(64) std::atomic<uint64_t> write_idx;
     uint64_t cached_read_idx;
@@ -166,6 +332,8 @@ struct InlineRing {
         read_idx.store(0, std::memory_order_relaxed);
         cached_write_idx = 0;
         writer_pid.store(0, std::memory_order_relaxed);
+        writer_start_pid.store(0, std::memory_order_relaxed);
+        writer_start_time.store(0, std::memory_order_relaxed);
         for (size_t i = 0; i < Capacity; ++i) {
             slots[i].seq.store(0, std::memory_order_relaxed);
         }
@@ -272,6 +440,11 @@ struct ArenaRing {
     uint32_t magic;
     std::atomic<bool> initialized;
     std::atomic<pid_t> writer_pid;
+    // The writer's process start time (see is_writer_alive), and the pid it belongs to: written by claim_writer after
+    // it wins writer_pid. In the header's padding (offsets 12 and 16): the layout and size are those of builds without
+    // them, which leave them zero (no start time recorded) and ignore them.
+    std::atomic<pid_t> writer_start_pid;
+    std::atomic<uint64_t> writer_start_time;
 
     alignas(64) std::atomic<uint64_t> write_idx;
     uint64_t cached_read_idx;
@@ -299,6 +472,8 @@ struct ArenaRing {
         cached_write_idx = 0;
         arena_read_cursor.store(0, std::memory_order_relaxed);
         writer_pid.store(0, std::memory_order_relaxed);
+        writer_start_pid.store(0, std::memory_order_relaxed);
+        writer_start_time.store(0, std::memory_order_relaxed);
         for (size_t i = 0; i < Capacity; ++i) {
             slots[i].seq.store(0, std::memory_order_relaxed);
         }
@@ -513,25 +688,65 @@ inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create,
 // Makes this process the ring's single writer, atomically: two publishers starting together cannot both win.
 // Refused (std::runtime_error) while another live process owns it, and also when this process already does (a second
 // publisher object for the same topic in one process would race the first one's unsynchronised write path).
-// A dead owner's ring is taken over (pid 0: no owner).
+// A dead owner's ring is taken over (pid 0: no owner), also one whose pid now belongs to another process (is_writer_alive).
+// After winning writer_pid, the owner records its start time: the tag writer_start_pid is cleared first, so a reader in
+// between sees "nothing recorded" (the pid check alone) rather than an old owner's start time under the new pid.
 template <typename RingT>
 inline void claim_writer(RingT& ring, const std::string& topic) {
     const pid_t me = getpid();
+    uint64_t my_start = 0;
+    const bool have_start = process_start_time(me, my_start);
     pid_t prev = ring.writer_pid.load(std::memory_order_acquire);
     for (;;) {
         if (prev == me) {
-            throw std::runtime_error("[fastmq] This process already has a publisher on topic: " + topic +
-                                     " (one publisher per topic)");
+            // Ours, or a dead process's that had our pid: its recorded start time tells them apart.
+            const bool stale = have_start && ring.writer_start_pid.load(std::memory_order_acquire) == me &&
+                               ring.writer_start_time.load(std::memory_order_acquire) != my_start;
+            if (!stale) {
+                throw std::runtime_error("[fastmq] This process already has a publisher on topic: " + topic +
+                                         " (one publisher per topic)");
+            }
+            // release the dead one's record (me -> 0), then claim it like any free ring
+            ring.writer_start_pid.store(0, std::memory_order_release);
+            if (ring.writer_pid.compare_exchange_strong(prev, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                prev = 0;
+            }
+            continue;
         }
-        if (prev != 0 && is_process_alive(prev)) {
+        if (prev != 0 && is_writer_alive(ring, prev)) {
             throw std::runtime_error("[fastmq] Active publisher PID " + std::to_string(prev) +
                                      " already owns topic: " + topic);
         }
         if (ring.writer_pid.compare_exchange_strong(prev, me, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ring.writer_start_pid.store(0, std::memory_order_release);  // the old owner's record is not ours
+            if (have_start) {
+                ring.writer_start_time.store(my_start, std::memory_order_release);
+                ring.writer_start_pid.store(me, std::memory_order_release);  // publishes the start time with it
+            }
             return;
         }
         // lost a race: `prev` is the new owner, check it again
     }
 }
+
+// The header layout is shared with other builds (and the Python binding checks segment sizes): the start-time fields
+// sit in padding, every other offset and the size stay as they were.
+namespace layout_check {
+struct Msg64 { uint8_t b[64]; };
+using I = InlineRing<Msg64, 16>;
+using A = ArenaRing<16, 4096>;
+static_assert(offsetof(I, writer_pid) == 8 && offsetof(I, writer_start_pid) == 12 &&
+              offsetof(I, writer_start_time) == 16 && offsetof(I, write_idx) == 64 &&
+              offsetof(I, cached_read_idx) == 72 && offsetof(I, read_idx) == 128 &&
+              offsetof(I, cached_write_idx) == 136 && offsetof(I, slots) == 192 &&
+              sizeof(I) == 192 + 16 * sizeof(RingSlot<Msg64>), "InlineRing header layout changed");
+static_assert(offsetof(A, writer_pid) == 8 && offsetof(A, writer_start_pid) == 12 &&
+              offsetof(A, writer_start_time) == 16 && offsetof(A, write_idx) == 64 &&
+              offsetof(A, cached_read_idx) == 72 && offsetof(A, arena_write_cursor) == 80 &&
+              offsetof(A, read_idx) == 128 && offsetof(A, cached_write_idx) == 136 &&
+              offsetof(A, arena_read_cursor) == 192 && offsetof(A, slots) == 256 &&
+              offsetof(A, data_arena) == 256 + 16 * 64 && sizeof(A) == 256 + 16 * 64 + 4096,
+              "ArenaRing header layout changed");
+}  // namespace layout_check
 
 } // namespace fastmq

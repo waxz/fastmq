@@ -80,7 +80,7 @@ public:
         return false;
     }
 
-    bool is_publisher_alive() const noexcept { return is_process_alive(publisher_pid()); }
+    bool is_publisher_alive() const noexcept { return is_writer_alive(*ring_); }  // pid and start time
 
     // the writer's pid as the segment records it, without the liveness syscall (0: none; a crashed one stays)
     pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }
@@ -172,7 +172,7 @@ public:
         return false;
     }
 
-    bool is_publisher_alive() const noexcept { return is_process_alive(publisher_pid()); }
+    bool is_publisher_alive() const noexcept { return is_writer_alive(*ring_); }  // pid and start time
 
     // the writer's pid as the segment records it, without the liveness syscall (0: none; a crashed one stays)
     pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }

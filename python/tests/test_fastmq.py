@@ -3,6 +3,7 @@ backpressure, size checks, timeouts.  pytest python/tests  (after `uv pip instal
 
 import multiprocessing as mp
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -616,3 +617,86 @@ def test_crashed_publisher_is_followed(topic):
     assert pub.publish(b"after")
     msg = sub.receive(timeout=0.5)
     assert msg is not None and msg.data == b"after" and sub.attaches == 2
+
+
+def _start_time(pid: int) -> int:
+    """Field 22 (starttime) of /proc/<pid>/stat: after the last ')' (comm may contain spaces and parentheses)."""
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        rest = f.read().rsplit(b")", 1)[1].split()
+    return int(rest[22 - 3])
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs /proc")
+@pytest.mark.parametrize("kind", ["inline", "arena"])
+def test_reused_pid_does_not_block_takeover(topic, kind):
+    """A crashed publisher's pid can be reused by an unrelated live process: kill(pid, 0) succeeds, but the segment
+    records the owner's start time with its pid, so the topic is not held forever. Crafted header: writer_pid at 8,
+    writer_start_pid at 12, writer_start_time at 16."""
+    import mmap
+
+    def make_pub():
+        if kind == "inline":
+            return fastmq.Publisher(topic, max_size=64, capacity=4)
+        return fastmq.ArenaPublisher(topic, capacity=4, arena_mb=1)
+
+    pub = make_pub()
+    assert struct.unpack_from("<iiQ", _header(topic), 8) == (os.getpid(), os.getpid(), _start_time(os.getpid()))
+    del pub  # a clean exit: writer_pid 0
+    sub = (fastmq.Subscriber(topic, max_size=64, capacity=4) if kind == "inline"
+           else fastmq.ArenaSubscriber(topic, capacity=4, arena_mb=1))
+    fd = os.open("/dev/shm/" + topic.lstrip("/"), os.O_RDWR)
+    m = mmap.mmap(fd, 64)  # the header line
+    os.close(fd)
+    try:
+        for live in {os.getppid(), 1}:  # live processes that are not the segment's owner
+            try:
+                real = _start_time(live)
+            except OSError:
+                continue
+            # the pid alone (nothing recorded for it, as a writer built before the start time leaves it): owned
+            struct.pack_into("<iiQ", m, 8, live, 0, 0)
+            with pytest.raises(RuntimeError, match="already owns"):
+                make_pub()
+            # the pid with its own start time: owned
+            struct.pack_into("<iiQ", m, 8, live, live, real)
+            with pytest.raises(RuntimeError, match="already owns"):
+                make_pub()
+            assert sub.publisher_alive
+            # the pid with another process's start time (the crashed owner's): dead, taken over
+            struct.pack_into("<iiQ", m, 8, live, live, real + 12345)
+            assert not sub.publisher_alive
+            pub = make_pub()
+            assert struct.unpack_from("<iiQ", m, 8) == (os.getpid(), os.getpid(), _start_time(os.getpid()))
+            assert sub.publisher_alive
+            assert pub.publish(b"taken over")
+            msg = sub.receive(timeout=0.5)
+            assert msg is not None and bytes(msg.data) == b"taken over"
+            del pub
+    finally:
+        m.close()
+
+
+def test_own_stale_record_is_taken_over(topic):
+    """A dead process that had this process's pid (its start time recorded, not ours): not "already has a publisher"."""
+    import mmap
+
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    del pub
+    fd = os.open("/dev/shm/" + topic.lstrip("/"), os.O_RDWR)
+    m = mmap.mmap(fd, 64)  # the header line
+    os.close(fd)
+    try:
+        me = os.getpid()
+        struct.pack_into("<iiQ", m, 8, me, me, _start_time(me) + 1)
+        pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+        assert struct.unpack_from("<iiQ", m, 8) == (me, me, _start_time(me))
+        with pytest.raises(RuntimeError, match="already has a publisher"):
+            fastmq.Publisher(topic, max_size=64, capacity=4)
+        del pub
+    finally:
+        m.close()
+
+
+def _header(topic: str) -> bytes:
+    with open("/dev/shm/" + topic.lstrip("/"), "rb") as f:
+        return f.read(64)

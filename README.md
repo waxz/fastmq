@@ -1,5 +1,7 @@
 # fastmq
 
+[![CI](https://github.com/waxz/fastmq/actions/workflows/ci.yml/badge.svg)](https://github.com/waxz/fastmq/actions/workflows/ci.yml)
+
 A zero-dependency, header-only C++17 lock-free POSIX shared memory (`shm_open` / `mmap`) message queue designed for ultra-low-latency robotics IPC.
 
 `fastmq` provides two specialized transport modes:
@@ -11,8 +13,8 @@ A zero-dependency, header-only C++17 lock-free POSIX shared memory (`shm_open` /
 ## Key Features
 
 * **Lock-Free & Deadlock-Immune**: Uses `std::atomic` (`acquire`/`release`) and atomic sequence state machines (`seq` odd/even commit stamps) instead of OS mutexes—a producer crashing mid-write via `SIGKILL` can never deadlock a subscriber.
-* **Automatic Crash Detection & Recovery**: Verifies producer liveness (`kill(pid, 0)`), detects uncommitted/torn writes left by crashed processes, repairs dirty slots automatically, and supports seamless producer takeover.
-* **Hardware-Accelerated CRC32C**: Uses native CPU intrinsics (`_mm_crc32_u64` via `-msse4.2` on x86_64 and `__crc32cd` on ARM64) for sub-microsecond payload and descriptor integrity verification. Without them a bitwise CRC32C (Castagnoli, `0x82F63B78`) computes the same values, so builds with and without hardware CRC interoperate (CTest `Checksum.CRC32C`).
+* **Automatic Crash Detection & Recovery**: Verifies producer liveness by pid plus process start time (`/proc/<pid>/stat`, so a recycled pid is not taken for the old publisher), detects uncommitted/torn writes left by crashed processes, repairs dirty slots automatically, and supports seamless producer takeover.
+* **Hardware-Accelerated CRC32C**: Uses native CPU intrinsics (`_mm_crc32_u64` via `-msse4.2` on x86_64 and `__crc32cd` on ARM64) for sub-microsecond payload and descriptor integrity verification; from 768 bytes on x86_64 three interleaved CRC streams joined by precomputed shift tables give about 2.8x the single-stream throughput (64 KB in about 2 µs). Without them a bitwise CRC32C (Castagnoli, `0x82F63B78`) computes the same values, so builds with and without hardware CRC interoperate (CTest `Checksum.CRC32C`).
 * **Adaptive Polling & Backpressure**: Configurable `BusySpin`, `Hybrid` (spin-then-sleep), and `NonBlocking` wait policies, plus producer-side ring/arena backpressure protection.
 * **RAII Resource Management**: Automatic `munmap()` cleanup via `std::unique_ptr` custom deleters and optional `shm_unlink()` on clean exit.
 * **Private Segments**: Segments are created with mode `0600`, and an existing segment is used only if it belongs to the process's effective user (another user's segment, or a `0666` one left by another user, throws `std::runtime_error`). Processes sharing a topic must run as the same user.
@@ -58,6 +60,8 @@ cmake --preset asan && cmake --build --preset asan && ctest --preset asan -V
 # ThreadSanitizer
 cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan -R CrossProcess -V
 ```
+
+CI (`.github/workflows/ci.yml`) runs these on every push and pull request: gcc and clang on x86_64, gcc on arm64, a software-CRC32C build (`-DFASTMQ_ENABLE_HW_CRC=OFF`), ASan/UBSan, TSan, and the Python tests on 3.10 to 3.13.
 
 ---
 

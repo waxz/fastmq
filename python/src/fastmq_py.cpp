@@ -170,7 +170,7 @@ public:
             if (pid == checked_pid_ && now < next_check_ && (alive_ || !impl_->has_unread())) return impl_.get();
             next_check_ = now + CHECK_EVERY;
             checked_pid_ = pid;
-            alive_ = fastmq::is_process_alive(pid);
+            alive_ = impl_->publisher_alive();  // kill(pid, 0) and the pid's start time
             if (alive_) return impl_.get();
             SegInfo seg = segment_info(name_);
             if (seg.size > 0 && seg.same(seg_)) return impl_.get();

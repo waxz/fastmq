@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp:
+    name: C++ ${{ matrix.compiler }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        compiler: [gcc, clang]
+        include:
+          - os: ubuntu-24.04-arm   # arm64: the ARMv8 CRC32C path
+            compiler: gcc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select the compiler
+        run: |
+          if [ "${{ matrix.compiler }}" = clang ]; then echo "CXX=clang++" >> "$GITHUB_ENV"; else echo "CXX=g++" >> "$GITHUB_ENV"; fi
+      - name: Configure
+        # hardware CRC32C through the portable flags (-msse4.2 / armv8-a+crc), not -march=native
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTMQ_ENABLE_NATIVE_ARCH=OFF -DFASTMQ_ENABLE_HW_CRC=ON
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  software-crc:
+    name: C++ software CRC32C (no SSE4.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTMQ_ENABLE_NATIVE_ARCH=OFF -DFASTMQ_ENABLE_HW_CRC=OFF
+          -DCMAKE_CXX_FLAGS=-mno-sse4.2
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+      - name: Test
+        run: |
+          ctest --test-dir build --output-on-failure
+          ./build/crc32c_check | grep -q "path: software"
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.preset }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [asan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Allow TSan's memory layout
+        # newer runner kernels randomise mmap with 32 bits, which TSan's shadow memory cannot handle
+        if: matrix.preset == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j "$(nproc)"
+      - name: Test (ASan + UBSan)
+        if: matrix.preset == 'asan'
+        run: ctest --preset asan --output-on-failure
+      - name: Test (TSan, cross-process)
+        if: matrix.preset == 'tsan'
+        run: ctest --preset tsan -R CrossProcess --output-on-failure
+
+  python:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-24.04-arm
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        # a portable build (no -march=native): what a wheel built here would be
+        run: python -m pip install -C cmake.define.FASTMQ_ENABLE_NATIVE_ARCH=OFF . numpy pytest
+      - name: Test
+        # from outside the checkout: its fastmq/ folder would shadow the installed package
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m pytest -q "$GITHUB_WORKSPACE/python/tests"
