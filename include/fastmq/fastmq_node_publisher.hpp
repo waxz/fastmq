@@ -21,16 +21,17 @@ public:
     explicit InlinePublisher(std::string topic_name, NodeOptions opts = {})
         : topic_(std::move(topic_name)), opts_(opts) {
         bool created = false;
-        ring_ = open_or_create_shm<RingType>(topic_.c_str(), /*allow_create=*/true, created);
+        ring_ = open_or_create_shm<RingType>(topic_.c_str(), /*allow_create=*/true, created, nullptr, opts_.broadcast);
         if (!ring_) {
             throw std::runtime_error("[fastmq] Failed to open/create InlinePublisher topic: " + topic_);
         }
 
         // Claim producer ownership atomically (refused if another live publisher, or one in this process, has it),
-        // then repair what a crashed previous writer left.
+        // then repair what a crashed previous writer left, and set the mode this publisher asks for.
         claim_writer(*ring_, topic_);
         if (!created) {
             recover_from_previous_writer();
+            if (ring_->broadcast() != opts_.broadcast) ring_->set_broadcast(opts_.broadcast);
         }
     }
 
@@ -50,14 +51,14 @@ public:
     InlinePublisher& operator=(InlinePublisher&&) noexcept = default;
 
     bool publish(const MsgT& msg, std::chrono::milliseconds timeout = std::chrono::milliseconds(50)) noexcept {
-        if (opts_.policy == WaitPolicy::NonBlocking) {
-            return ring_->try_push(msg);
+        if (opts_.policy == WaitPolicy::NonBlocking || opts_.broadcast) {
+            return ring_->try_push(msg, opts_.broadcast);
         }
         return ring_->push(msg, timeout);
     }
 
     bool try_publish(const MsgT& msg) noexcept {
-        return ring_->try_push(msg);
+        return ring_->try_push(msg, opts_.broadcast);
     }
 
 private:

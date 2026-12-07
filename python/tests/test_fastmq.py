@@ -725,3 +725,116 @@ def test_own_stale_record_is_taken_over(topic):
 def _header(topic: str) -> bytes:
     with open("/dev/shm/" + topic.lstrip("/"), "rb") as f:
         return f.read(64)
+
+
+# ---- broadcast mode: many subscribers ------------------------------------------------------------------------------
+
+
+def test_broadcast_every_subscriber_gets_every_message(topic):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)
+    subs = [fastmq.Subscriber(topic, max_size=64, capacity=16, connect_timeout=0) for _ in range(4)]
+    assert pub.broadcast and all(s.broadcast for s in subs)
+    for k in range(10):
+        assert pub.publish(struct.pack("<I", k))
+    for s in subs:  # each in turn, every message, in order: reading does not take a message from the others
+        assert [struct.unpack("<I", s.receive(0).data)[0] for _ in range(10)] == list(range(10))
+        assert s.receive(0) is None and s.dropped == 0
+
+
+def test_broadcast_publisher_never_waits_and_a_slow_subscriber_skips_ahead(topic):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)
+    fast = fastmq.Subscriber(topic, max_size=64, capacity=16, connect_timeout=0)
+    slow = fastmq.Subscriber(topic, max_size=64, capacity=16, connect_timeout=0)
+    got = []
+    t = time.perf_counter()
+    for k in range(100):
+        assert pub.publish(struct.pack("<I", k), timeout=1.0)  # never full: no wait, even with a timeout
+        got.append(struct.unpack("<I", fast.receive(0).data)[0])
+    assert time.perf_counter() - t < 0.5
+    assert got == list(range(100)) and fast.dropped == 0
+    # the slow one read nothing: the ring holds the newest 16, the 84 before them are counted as missed
+    assert [struct.unpack("<I", slow.receive(0).data)[0] for _ in range(16)] == list(range(84, 100))
+    assert slow.receive(0) is None and slow.dropped == 84
+
+
+def test_broadcast_where_a_subscriber_starts(topic):
+    """Joining a running topic: the next message on. Started before its publisher: everything from the start."""
+    early = fastmq.Subscriber(topic, max_size=64, capacity=16)  # no publisher yet
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)
+    for k in range(5):
+        pub.publish(bytes([k]))
+    late = fastmq.Subscriber(topic, max_size=64, capacity=16, connect_timeout=0)
+    assert late.receive(0) is None  # nothing old
+    pub.publish(bytes([5]))
+    assert late.receive(0.1).data == bytes([5]) and late.receive(0) is None
+    assert [early.receive(0.1).data[0] for _ in range(6)] == list(range(6))
+
+
+def test_broadcast_publisher_restarts(topic):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)
+    subs = [fastmq.Subscriber(topic, max_size=64, capacity=16, connect_timeout=0) for _ in range(3)]
+    pub.publish(b"one")
+    del pub  # gone: the segment stays, the next publisher takes it over
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)
+    pub.publish(b"two")
+    for s in subs:
+        assert [s.receive(0.1).data for _ in range(2)] == [b"one", b"two"] and s.attaches == 1
+    del pub
+    fastmq.unlink(topic)
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)  # a fresh segment
+    pub.publish(b"three")
+    pub.publish(b"four")
+    for s in subs:  # each follows it from its first message
+        assert [s.receive(0.2).data for _ in range(2)] == [b"three", b"four"] and s.attaches == 2
+
+
+def test_mode_is_the_publishers(topic):
+    """A later publisher on the segment sets the mode; a queue publisher's reader does not get broadcast leftovers."""
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)
+    sub = fastmq.Subscriber(topic, max_size=64, capacity=4, connect_timeout=0)
+    assert not pub.broadcast and not sub.broadcast
+    assert all(pub.publish(bytes([k]), timeout=0) for k in range(4)) and not pub.publish(b"x", timeout=0)
+    del pub
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4, broadcast=True)
+    assert sub.broadcast
+    for k in range(10, 20):
+        assert pub.publish(bytes([k]), timeout=0)
+    assert [sub.receive(0).data[0] for _ in range(4)] == [16, 17, 18, 19]  # its own cursor: from where it was, the
+    assert sub.receive(0) is None                                          # newest 4 are what is left
+    del pub
+    pub = fastmq.Publisher(topic, max_size=64, capacity=4)  # back to a queue
+    assert not sub.broadcast and sub.receive(0) is None
+    assert pub.publish(b"q", timeout=0)
+    assert sub.receive(0).data == b"q"
+
+
+def _broadcast_reader(topic, n, ready, q):
+    sub = fastmq.Subscriber(topic, max_size=256, capacity=1024, connect_timeout=5.0)
+    ready.set()
+    got = []
+    while len(got) < n:
+        m = sub.receive(timeout=5.0)
+        if m is None:
+            break
+        got.append(struct.unpack("<Q", m.data[:8])[0])
+    q.put((got == list(range(n)), len(got), sub.dropped))
+
+
+def test_broadcast_across_processes(topic):
+    n, readers = 5000, 3
+    pub = fastmq.Publisher(topic, max_size=256, capacity=1024, broadcast=True)
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    ready = [ctx.Event() for _ in range(readers)]
+    ps = [ctx.Process(target=_broadcast_reader, args=(topic, n, ready[i], q)) for i in range(readers)]
+    for p in ps:
+        p.start()
+    assert all(e.wait(20) for e in ready)
+    for k in range(n):
+        pub.publish(struct.pack("<Q", k) + bytes(56))
+        if k % 512 == 511:
+            time.sleep(0.01)  # stay within the ring: the readers get every message
+    res = [q.get(timeout=30) for _ in range(readers)]
+    for p in ps:
+        p.join(10)
+    assert res == [(True, n, 0)] * readers

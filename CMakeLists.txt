@@ -102,10 +102,15 @@ if(FASTMQ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     add_fastmq_executable(xproc_imu      tests/cross_proc_imu.cpp)
     add_fastmq_executable(xproc_lidar    tests/cross_proc_lidar.cpp)
     add_fastmq_executable(crc32c_check   tests/crc32c_check.cpp)
+    add_fastmq_executable(broadcast_check tests/broadcast_check.cpp)
 
     # CRC32C: the hardware path equals the software reference (and the reference is Castagnoli's CRC32C)
     add_test(NAME Checksum.CRC32C COMMAND crc32c_check)
     set_tests_properties(Checksum.CRC32C PROPERTIES TIMEOUT 5)
+
+    # Broadcast mode (many subscribers): forked readers under a publisher that laps them, then a lossless paced round
+    add_test(NAME Broadcast.ManySubscribers COMMAND broadcast_check)
+    set_tests_properties(Broadcast.ManySubscribers PROPERTIES TIMEOUT 120)
 
     # --------------------------------------------------------------------------
     # Test Suite A: Crash Recovery Lifecycle (Sequential Steps)

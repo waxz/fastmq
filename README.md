@@ -18,6 +18,12 @@ A zero-dependency, header-only C++17 lock-free POSIX shared memory (`shm_open` /
 * **Adaptive Polling & Backpressure**: Configurable `BusySpin`, `Hybrid` (spin-then-sleep), and `NonBlocking` wait policies, plus producer-side ring/arena backpressure protection.
 * **RAII Resource Management**: Automatic `munmap()` cleanup via `std::unique_ptr` custom deleters and optional `shm_unlink()` on clean exit.
 * **Private Segments**: Segments are created with mode `0600`, and an existing segment is used only if it belongs to the process's effective user (another user's segment, or a `0666` one left by another user, throws `std::runtime_error`). Processes sharing a topic must run as the same user.
+* **One or Many Subscribers (inline topics)**: queue mode (the default) has one subscriber and backpressure: the
+  publisher waits while the ring is full, nothing is lost. Broadcast mode (`NodeOptions::broadcast` on the publisher,
+  `broadcast=True` in Python) has any number of subscribers, in any processes: each reads every message with its own
+  cursor (a seqlock read: nothing is written to the segment), the publisher never waits, and a subscriber that falls a
+  whole ring behind skips to the oldest message still there and counts what it missed (`dropped()`). See
+  [Broadcast mode](#broadcast-mode-many-subscribers).
 * **One Publisher per Topic**: Ownership is taken with an atomic compare-and-swap on the segment's `writer_pid`, so of two publishers starting together exactly one wins. A second publisher is refused (`std::runtime_error`) while another live process owns the topic, and also when the same process already has one.
 
 ---
@@ -165,6 +171,45 @@ void run_perception() {
 
 ---
 
+### Broadcast mode: many subscribers
+
+A queue-mode topic has one reader: the read index lives in the segment, so a second subscriber takes messages from
+the first (each gets some). For a topic several processes read (robot state for a controller, a viewer and a logger),
+the publisher sets broadcast mode:
+
+```cpp
+fastmq::NodeOptions po;
+po.broadcast = true;                                   // set by the publisher; subscribers follow the topic's mode
+fastmq::InlinePublisher<JointState, 64> pub("/robot/state", po);
+pub.publish(state);                                    // never waits: the oldest slot is overwritten
+
+fastmq::InlineSubscriber<JointState, 64> viewer("/robot/state");   // as many as needed, in any processes
+fastmq::InlineSubscriber<JointState, 64> logger("/robot/state");
+JointState s{};
+while (viewer.receive(s)) { /* every message, in order, unless it falls a ring behind */ }
+viewer.dropped();                                      // messages it missed (it was a whole ring behind)
+```
+
+- **Where a subscriber starts:** one that attaches to a running topic starts at the next message (it gets nothing old).
+  In Python, one that was waiting for its publisher (it started first, or the publisher started over on a fresh
+  segment) starts at the oldest message in the ring, so it gets the publisher's first messages too
+  (`NodeOptions::from_oldest` in C++).
+- **Slow subscribers:** the publisher does not wait for anyone. A subscriber more than `capacity` messages behind
+  skips to the oldest message still in the ring; a slot overwritten while it was being copied is detected (its
+  sequence changed) and skipped. Both count in `dropped()`. Choose `capacity` larger than the longest burst a
+  subscriber can fall behind by, to lose nothing.
+- **Integrity:** each read is a seqlock read: the slot's sequence before and after the copy, then the CRC32C. Under a
+  publisher lapping a 4-slot ring 13 M times a second with four readers, no torn or corrupted message got through
+  (CTest `Broadcast.ManySubscribers`). ThreadSanitizer reports the seqlock copy itself as a race (it is one, by
+  design: the sequence re-check discards it).
+- **The mode is the publisher's:** it is kept in the segment's magic (`FMQ3` broadcast, `FMQ1` queue), and a
+  publisher taking over a segment sets its own mode. A subscriber that was reading a queue topic that becomes
+  broadcast goes on from what it had not read yet; a topic that goes back to queue mode starts its queue at the
+  newest message.
+- Arena topics (large frames) stay single-subscriber: their frames' space is reused only after the reader has
+  released them, so a second reader would need its own release.
+- Queue-mode latency is unchanged (busy-spin p50 0.17–0.21 µs before and after on this machine).
+
 ## 5. Python Binding
 
 A pybind11 module with the same queues: `Publisher` / `Subscriber` (InlineRing, small messages) and
@@ -214,7 +259,12 @@ f = view.receive(timeout=0.1)                             # or a copy: a Frame (
 - Both ends of a topic must use the same sizes. The binding checks the segment's size before mapping it and raises
   `ValueError` on a mismatch (the C++ core would map past the end of the file). `fastmq.unlink(topic)` removes a
   stale segment.
-- One publisher and one subscriber per topic (single producer, single consumer). A second publisher is refused
+- **Many subscribers:** `fastmq.Publisher(topic, ..., broadcast=True)` makes a broadcast topic: any number of
+  `Subscriber`s each get every message (see [Broadcast mode](#broadcast-mode-many-subscribers)); `publish()` never
+  waits there. `Subscriber.dropped` counts the messages a subscriber missed by falling a whole ring behind (over every
+  re-attach); `Publisher.broadcast` and `Subscriber.broadcast` give the topic's mode. Without `broadcast` a topic is a
+  queue with one subscriber: a second one would take messages from the first.
+- One publisher per topic. A second publisher is refused
   (`RuntimeError`) while another live process owns the topic, and also in the same process (two
   `fastmq.Publisher(topic)` objects): delete the first one before making another. A publisher stays alive while a
   `ClaimedFrame` or a buffer of it does.
@@ -263,11 +313,12 @@ fastmq/
 ├── python/
 │   ├── src/fastmq_py.cpp            # pybind11 module fastmq._fastmq
 │   ├── fastmq/__init__.py           # the Python package
-│   ├── tests/test_fastmq.py         # pytest: round trips, arena zero-copy, size checks, cross-process
+│   ├── tests/test_fastmq.py         # pytest: round trips, arena zero-copy, size checks, cross-process, broadcast
 │   └── examples/round_trip.py       # cross-process round-trip latency
 └── tests/
     ├── cross_proc_imu.cpp           # Cross-process 1000 Hz IMU latency & CPU benchmark
     ├── cross_proc_lidar.cpp         # Cross-process 30 Hz 1.2 MB zero-copy benchmark
     ├── crc32c_check.cpp             # CRC32C: hardware path == software reference
+    ├── broadcast_check.cpp          # Broadcast mode: forked subscribers under a lapping publisher, then lossless
     └── run_xproc_test.cmake         # Multi-process CTest runner
 ```

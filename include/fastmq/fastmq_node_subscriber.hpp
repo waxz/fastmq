@@ -37,6 +37,7 @@ public:
             }
             throw std::runtime_error("[fastmq] Timed out connecting InlineSubscriber to topic: " + topic_);
         }
+        sync_mode();  // broadcast: the cursor starts at the newest message (opts.from_oldest: the oldest)
     }
 
     ~InlineSubscriber() {
@@ -51,19 +52,27 @@ public:
     InlineSubscriber& operator=(InlineSubscriber&&) noexcept = default;
 
     bool try_receive(MsgT& out_msg, bool* out_corrupted = nullptr) noexcept {
+        if (sync_mode()) return ring_->try_read(cursor_, out_msg, dropped_, out_corrupted);
         return ring_->try_pop(out_msg, out_corrupted);
     }
 
+    // broadcast mode: messages this subscriber missed (it fell a whole ring behind, or a slot was overwritten while it
+    // was read). Queue mode: 0 (the publisher waits instead)
+    uint64_t dropped() const noexcept { return dropped_; }
+
+    // the topic's mode as the publisher set it
+    bool broadcast() const noexcept { return ring_->broadcast(); }
+
     bool receive(MsgT& out_msg, std::chrono::milliseconds timeout = std::chrono::milliseconds(1000)) {
         bool corrupted = false;
-        if (ring_->try_pop(out_msg, &corrupted)) return true;
+        if (try_receive(out_msg, &corrupted)) return true;
         if (corrupted || opts_.policy == WaitPolicy::NonBlocking) return false;
 
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         int idle_spins = 0;
 
         while (std::chrono::steady_clock::now() < deadline) {
-            if (ring_->try_pop(out_msg, &corrupted)) {
+            if (try_receive(out_msg, &corrupted)) {
                 return true;
             }
             if (corrupted) {
@@ -87,13 +96,34 @@ public:
     pid_t publisher_pid() const noexcept { return ring_->writer_pid.load(std::memory_order_acquire); }
 
     // something unread in the ring (does not consume)
-    bool has_unread() noexcept { return ring_->has_unread(); }
+    bool has_unread() noexcept { return sync_mode() ? ring_->has_unread_from(cursor_) : ring_->has_unread(); }
 
 private:
+    // true in broadcast mode; the first time it is seen, the cursor starts at the newest message (opts.from_oldest:
+    // the oldest still in the ring), or, for a subscriber that was reading the topic as a queue, where it left off
+    bool sync_mode() noexcept {
+        if (!ring_->broadcast()) {
+            cursor_set_ = false;
+            was_queue_ = true;
+            return false;
+        }
+        if (!cursor_set_) {
+            const uint64_t w = ring_->write_idx.load(std::memory_order_acquire);
+            if (was_queue_) cursor_ = ring_->read_idx.load(std::memory_order_acquire);
+            else cursor_ = !opts_.from_oldest ? w : (w > Capacity ? w - Capacity : 0);
+            cursor_set_ = true;
+        }
+        return true;
+    }
+
     std::string topic_;
     NodeOptions opts_;
     ShmPtr<RingType> ring_{nullptr};
     mutable WriterWatch watch_;
+    uint64_t cursor_ = 0;  // broadcast mode: this subscriber's next index
+    bool cursor_set_ = false;
+    bool was_queue_ = false;  // it has read this ring in queue mode
+    uint64_t dropped_ = 0;
 };
 
 // =============================================================================
