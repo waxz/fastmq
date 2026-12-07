@@ -838,3 +838,28 @@ def test_broadcast_across_processes(topic):
     for p in ps:
         p.join(10)
     assert res == [(True, n, 0)] * readers
+
+
+def _write_then_exit(topic, n):
+    pub = fastmq.Publisher(topic, max_size=64, capacity=16, broadcast=True)
+    for k in range(n):
+        pub.publish(bytes([k]))
+        time.sleep(0.002)
+
+
+def test_a_publisher_that_wrote_and_left_is_not_a_new_segment(topic):
+    """Writes through the mapping change the segment's ctime: the subscriber must not take that for a publisher that
+    started over (it attached again and, in broadcast mode, read the ring a second time)."""
+    sub = fastmq.Subscriber(topic, max_size=64, capacity=16)
+    p = mp.get_context("spawn").Process(target=_write_then_exit, args=(topic, 40))
+    p.start()
+    got = []
+    t = time.monotonic()
+    while time.monotonic() - t < 10 and (p.is_alive() or len(got) < 40):
+        m = sub.receive(timeout=0.05)
+        if m is not None:
+            got.append(m.data[0])
+    p.join(10)
+    for _ in range(10):  # past the 20 ms liveness check: the publisher is seen gone, the segment looked up again
+        assert sub.receive(timeout=0.03) is None
+    assert got == list(range(40)) and sub.attaches == 1 and not sub.publisher_alive

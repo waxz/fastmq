@@ -114,13 +114,14 @@ long long segment_size(const std::string& name) {
     return size;
 }
 
-// a segment's identity: a publisher that starts over (unlink, create) makes a new file, another inode and ctime
+// a segment's identity: a publisher that starts over (unlink, create) makes a new file, another inode (tmpfs numbers
+// them from a counter that only grows). Not the ctime: writes through the mapping update it, so a segment its publisher
+// wrote and left looked like a new one, and the subscriber attached to it again (broadcast mode: read it again).
 struct SegInfo {
     long long size = -1;  // -1: no segment
     unsigned long long ino = 0;
-    long long ctime_ns = 0;
     bool denied = false;  // exists, but another user's (shm_open: EACCES)
-    bool same(const SegInfo& o) const { return ino == o.ino && ctime_ns == o.ctime_ns; }
+    bool same(const SegInfo& o) const { return ino == o.ino; }
 };
 
 SegInfo segment_info(const std::string& name) {
@@ -134,7 +135,6 @@ SegInfo segment_info(const std::string& name) {
     if (fstat(fd, &st) == 0) {
         out.size = static_cast<long long>(st.st_size);
         out.ino = static_cast<unsigned long long>(st.st_ino);
-        out.ctime_ns = static_cast<long long>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
     }
     close(fd);
     return out;
