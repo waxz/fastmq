@@ -18,6 +18,8 @@
 
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -40,6 +42,9 @@ namespace fastmq {
 
 constexpr uint32_t MAGIC_INLINE = 0x464D5131; // "FMQ1"
 constexpr uint32_t MAGIC_ARENA  = 0x464D5132; // "FMQ2"
+// An InlineRing in broadcast mode (many subscribers): the same layout as MAGIC_INLINE; the publisher overwrites the
+// oldest slot instead of waiting, and every subscriber reads with its own cursor (InlineRing::try_read).
+constexpr uint32_t MAGIC_INLINE_BCAST = 0x464D5133; // "FMQ3"
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "64-bit atomics must be lock-free");
 static_assert(std::atomic<pid_t>::is_always_lock_free, "pid_t atomics must be lock-free");
@@ -276,6 +281,62 @@ inline bool is_writer_alive(const RingT& ring) noexcept {
     }
 }
 
+// is_writer_alive for a reader that asks often (every loop): the full check reads /proc/<pid>/stat, about 7 us. Once
+// the current writer has been verified, it is held by a pidfd (Linux 5.3+): then a check is two atomic loads and a
+// poll(), well under a microsecond, and a reused pid cannot fool it (the pidfd is the process, not the number). It
+// verifies again when the segment names another writer or start time, and without pidfds does the full check each
+// time. Not thread-safe: one per subscriber.
+class WriterWatch {
+public:
+    WriterWatch() = default;
+    WriterWatch(const WriterWatch&) noexcept {}  // a copy starts unverified
+    WriterWatch& operator=(const WriterWatch&) noexcept { reset(); return *this; }
+    ~WriterWatch() { reset(); }
+
+    template <typename RingT>
+    bool alive(const RingT& ring) noexcept {
+        const pid_t pid = ring.writer_pid.load(std::memory_order_acquire);
+        if (pid <= 0) return false;
+        const pid_t rec_pid = ring.writer_start_pid.load(std::memory_order_acquire);
+        const uint64_t rec = ring.writer_start_time.load(std::memory_order_acquire);
+        if (fd_ >= 0 && pid == pid_ && rec_pid == pid && rec == start_) {
+            struct pollfd p{fd_, POLLIN, 0};
+            const int r = ::poll(&p, 1, 0);
+            if (r == 0) return true;               // still running
+            if (r > 0) return false;               // exited (readable: the process is gone, whatever has its pid now)
+        }
+        reset();
+        if (rec_pid != pid) return is_writer_alive(ring);  // no start time for this writer: the plain check
+#if defined(__linux__) && defined(SYS_pidfd_open)
+        // the pidfd first, then the start time: if the pidfd's process is still running after the read, the /proc
+        // entry read was that process's, so the pidfd is the writer the segment recorded
+        const int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+        if (fd >= 0) {
+            uint64_t now = 0;
+            struct pollfd p{fd, POLLIN, 0};
+            if (process_start_time(pid, now) && now == rec && ::poll(&p, 1, 0) == 0 &&
+                ring.writer_pid.load(std::memory_order_acquire) == pid) {
+                fd_ = fd; pid_ = pid; start_ = rec;
+                return true;
+            }
+            ::close(fd);
+        }
+#endif
+        return is_writer_alive(ring);
+    }
+
+private:
+    void reset() noexcept {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+        pid_ = 0;
+        start_ = 0;
+    }
+    int fd_ = -1;
+    pid_t pid_ = 0;
+    uint64_t start_ = 0;
+};
+
 // =============================================================================
 // 2. SHARED RING SLOT TEMPLATE (No ODR conflicts, Cache-Line Aligned)
 // =============================================================================
@@ -325,8 +386,8 @@ struct InlineRing {
     uint64_t cached_write_idx;  // consumer-private cache of write_idx (in read_idx's cache line, which had room)
     RingSlot<T> slots[Capacity];
 
-    void init_header() noexcept {
-        magic = MAGIC_INLINE;
+    void init_header(bool broadcast = false) noexcept {
+        magic = broadcast ? MAGIC_INLINE_BCAST : MAGIC_INLINE;
         write_idx.store(0, std::memory_order_relaxed);
         cached_read_idx = 0;
         read_idx.store(0, std::memory_order_relaxed);
@@ -340,12 +401,30 @@ struct InlineRing {
         initialized.store(true, std::memory_order_release);
     }
 
-    bool verify_magic() const noexcept { return magic == MAGIC_INLINE; }
+    bool verify_magic() const noexcept { return magic == MAGIC_INLINE || magic == MAGIC_INLINE_BCAST; }
 
-    // Non-blocking push with backpressure check
-    bool try_push(const T& item) noexcept {
+    // The ring's mode: queue (one subscriber, the publisher waits while it is full) or broadcast (any number of
+    // subscribers, each with its own cursor; the publisher never waits). The writer may switch it (set_broadcast), so
+    // readers load it each time (it shares the header's cache line, which stays in their cache).
+    bool broadcast() const noexcept { return __atomic_load_n(&magic, __ATOMIC_ACQUIRE) == MAGIC_INLINE_BCAST; }
+
+    // The writer only (claim_writer won): switch the mode of a segment an earlier publisher made. Into queue mode the
+    // shared read index jumps to the newest message (what broadcast readers left behind is not a backlog).
+    void set_broadcast(bool on) noexcept {
+        if (!on) {
+            const uint64_t w = write_idx.load(std::memory_order_acquire);
+            read_idx.store(w, std::memory_order_release);
+            cached_read_idx = w;
+        }
+        __atomic_store_n(&magic, on ? MAGIC_INLINE_BCAST : MAGIC_INLINE, __ATOMIC_RELEASE);
+    }
+
+    // Non-blocking push. Queue mode (overwrite false): false while the ring is full (backpressure). Broadcast mode
+    // (overwrite true): never full, the oldest slot is overwritten; a subscriber that falls Capacity behind skips
+    // ahead and counts what it missed.
+    bool try_push(const T& item, bool overwrite = false) noexcept {
         const uint64_t w_idx = write_idx.load(std::memory_order_relaxed);
-        if (w_idx - cached_read_idx >= Capacity) {
+        if (!overwrite && w_idx - cached_read_idx >= Capacity) {
             cached_read_idx = read_idx.load(std::memory_order_acquire);
             if (w_idx - cached_read_idx >= Capacity) {
                 return false; // Ring full
@@ -353,7 +432,10 @@ struct InlineRing {
         }
 
         RingSlot<T>& slot = slots[w_idx & (Capacity - 1)];
-        slot.seq.store(w_idx * 2 + 1, std::memory_order_release); // Mark dirty
+        slot.seq.store(w_idx * 2 + 1, std::memory_order_relaxed); // Mark dirty
+        // The data writes must not move before the dirty mark: a broadcast reader may be copying this slot (an older
+        // message) and checks the mark again after its copy (seqlock). On x86 this is a compiler barrier only.
+        std::atomic_thread_fence(std::memory_order_release);
         slot.data = item;
         slot.checksum = compute_crc32(slot.data);
         slot.seq.store(w_idx * 2 + 2, std::memory_order_release); // Commit
@@ -362,11 +444,12 @@ struct InlineRing {
     }
 
     // Blocking push with spin + yield backpressure
-    bool push(const T& item, std::chrono::milliseconds timeout = std::chrono::milliseconds(100)) noexcept {
-        if (try_push(item)) return true;
+    bool push(const T& item, std::chrono::milliseconds timeout = std::chrono::milliseconds(100),
+              bool overwrite = false) noexcept {
+        if (try_push(item, overwrite)) return true;
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         for (uint32_t spins = 1;; ++spins) {
-            if (try_push(item)) return true;
+            if (try_push(item, overwrite)) return true;
             if (spins < 64) FASTMQ_CPU_RELAX();
             else std::this_thread::yield();
             // the clock every 16 tries only (a try is a few loads while the ring stays full)
@@ -400,6 +483,53 @@ struct InlineRing {
 
     // Consumer: anything unread (does not consume)
     bool has_unread() noexcept { return has_committed(read_idx.load(std::memory_order_relaxed)); }
+
+    // Broadcast mode, a subscriber's read with its own cursor (in its process; the ring is not written). The next
+    // message at or after `cursor`: a cursor more than Capacity behind skips to the oldest message still in the ring,
+    // and a slot overwritten while it was copied is skipped too; both add to `dropped`. A slot whose sequence is
+    // behind its index (not written as this index) or whose checksum fails sets *out_corrupted and is skipped.
+    bool try_read(uint64_t& cursor, T& out_item, uint64_t& dropped, bool* out_corrupted = nullptr) noexcept {
+        if (out_corrupted) *out_corrupted = false;
+        for (;;) {
+            const uint64_t w = write_idx.load(std::memory_order_acquire);
+            if (cursor > w) cursor = w;  // write_idx only grows; a garbage cursor must not read unwritten slots
+            if (cursor == w) return false;
+            if (w - cursor > Capacity) {
+                dropped += w - Capacity - cursor;
+                cursor = w - Capacity;
+            }
+            RingSlot<T>& slot = slots[cursor & (Capacity - 1)];
+            const uint64_t expect = cursor * 2 + 2;
+            const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+            if (s1 != expect) {
+                ++cursor;
+                if (s1 > expect) {  // overwritten by a later message (or being overwritten): lapped
+                    ++dropped;
+                    continue;
+                }
+                if (out_corrupted) *out_corrupted = true;
+                return false;
+            }
+            T local_copy = slot.data;
+            const uint32_t checksum = slot.checksum;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_relaxed) != s1) {  // overwritten while copying
+                ++cursor;
+                ++dropped;
+                continue;
+            }
+            ++cursor;
+            if (compute_crc32(local_copy) != checksum) {
+                if (out_corrupted) *out_corrupted = true;
+                return false;
+            }
+            out_item = local_copy;
+            return true;
+        }
+    }
+
+    // Broadcast mode: anything at or after `cursor`
+    bool has_unread_from(uint64_t cursor) const noexcept { return cursor < write_idx.load(std::memory_order_acquire); }
 
     // Check if a crashed producer left an uncommitted write at write_idx
     bool has_torn_write() const noexcept {
@@ -463,7 +593,7 @@ struct ArenaRing {
         uint64_t slot_idx;
     };
 
-    void init_header() noexcept {
+    void init_header(bool /*broadcast: inline rings only*/ = false) noexcept {
         magic = MAGIC_ARENA;
         write_idx.store(0, std::memory_order_relaxed);
         cached_read_idx = 0;
@@ -607,7 +737,7 @@ struct SegmentNotReady : std::runtime_error {
 // returns nullptr with an error message.
 template <typename RingT>
 inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create, bool& out_created,
-                                        bool* out_not_ready = nullptr) {
+                                        bool* out_not_ready = nullptr, bool broadcast = false) {
     out_created = false;
     if (out_not_ready) *out_not_ready = false;
     int fd = -1;
@@ -665,7 +795,7 @@ inline ShmPtr<RingT> open_or_create_shm(const char* shm_name, bool allow_create,
         // Default-initialise only (no `{}`): a fresh segment from ftruncate is already zero, and value-initialising
         // would touch every page of the arena (~150 ms for 256 MB), longer than a subscriber waits for `initialized`.
         ring.reset(new (raw_ptr) RingT);
-        ring->init_header();
+        ring->init_header(broadcast);
     } else {
         ring.reset(std::launder(reinterpret_cast<RingT*>(raw_ptr)));
         int retries = 100;

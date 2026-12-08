@@ -114,13 +114,14 @@ long long segment_size(const std::string& name) {
     return size;
 }
 
-// a segment's identity: a publisher that starts over (unlink, create) makes a new file, another inode and ctime
+// a segment's identity: a publisher that starts over (unlink, create) makes a new file, another inode (tmpfs numbers
+// them from a counter that only grows). Not the ctime: writes through the mapping update it, so a segment its publisher
+// wrote and left looked like a new one, and the subscriber attached to it again (broadcast mode: read it again).
 struct SegInfo {
     long long size = -1;  // -1: no segment
     unsigned long long ino = 0;
-    long long ctime_ns = 0;
     bool denied = false;  // exists, but another user's (shm_open: EACCES)
-    bool same(const SegInfo& o) const { return ino == o.ino && ctime_ns == o.ctime_ns; }
+    bool same(const SegInfo& o) const { return ino == o.ino; }
 };
 
 SegInfo segment_info(const std::string& name) {
@@ -134,7 +135,6 @@ SegInfo segment_info(const std::string& name) {
     if (fstat(fd, &st) == 0) {
         out.size = static_cast<long long>(st.st_size);
         out.ino = static_cast<unsigned long long>(st.st_ino);
-        out.ctime_ns = static_cast<long long>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
     }
     close(fd);
     return out;
@@ -157,7 +157,9 @@ SegInfo segment_info(const std::string& name) {
 template <typename Base>
 class Attachment {
 public:
-    using Factory = std::function<std::unique_ptr<Base>()>;
+    // make(late): late is true when this attach comes after a get() that found no segment (or let one go): the
+    // segment's messages were all published since this subscriber was waiting for them (broadcast: read them all)
+    using Factory = std::function<std::unique_ptr<Base>(bool late)>;
     static constexpr steady_clock::duration CHECK_EVERY = milliseconds(20);
     Attachment(std::string name, Factory make, bool reconnect)
         : name_(std::move(name)), make_(std::move(make)), reconnect_(reconnect) {}
@@ -174,14 +176,20 @@ public:
             if (alive_) return impl_.get();
             SegInfo seg = segment_info(name_);
             if (seg.size > 0 && seg.same(seg_)) return impl_.get();
+            retired_dropped_ += impl_->dropped();
             impl_.reset();  // its publisher gone and the segment replaced (or removed)
+            late_ = true;
         }
         SegInfo now = segment_info(name_);
         if (now.denied) throw std::runtime_error("fastmq: permission denied on " + name_ + ": another user's segment");
-        if (now.size <= 0) return nullptr;  // none yet (or being created)
+        if (now.size <= 0) {  // none yet (or being created)
+            late_ = true;
+            return nullptr;
+        }
         try {
-            impl_ = make_();
+            impl_ = make_(late_);
         } catch (const fastmq::SegmentNotReady&) {
+            late_ = true;
             return nullptr;  // its publisher has not finished creating it: try again at the next call
         }
         seg_ = now;
@@ -192,6 +200,8 @@ public:
     Base* current() const { return impl_.get(); }
     std::shared_ptr<Base> shared() const { return impl_; }  // keeps this mapping alive (a buffer handed to Python)
     size_t attaches() const { return attaches_; }
+    // broadcast mode: messages missed, over every attachment
+    uint64_t dropped() const { return retired_dropped_ + (impl_ ? impl_->dropped() : 0); }
 
 private:
     std::string name_;
@@ -200,6 +210,8 @@ private:
     std::shared_ptr<Base> impl_;  // shared: a buffer handed to Python keeps the mapping it points into
     SegInfo seg_;
     size_t attaches_ = 0;
+    uint64_t retired_dropped_ = 0;  // what the attachments let go missed
+    bool late_ = false;
     steady_clock::time_point next_check_{};  // the next liveness / segment check is due then
     pid_t checked_pid_ = 0;                  // the writer pid that check saw
     bool alive_ = false;                     // and its verdict
@@ -229,8 +241,10 @@ void check_segment(const std::string& name, size_t expected, const char* what) {
     }
 }
 
-fastmq::NodeOptions make_options(fastmq::WaitPolicy policy, double sleep_s, double connect_timeout_s, bool unlink_on_exit) {
+fastmq::NodeOptions make_options(fastmq::WaitPolicy policy, double sleep_s, double connect_timeout_s, bool unlink_on_exit,
+                                 bool broadcast = false) {
     fastmq::NodeOptions o;
+    o.broadcast = broadcast;
     o.policy = policy;
     o.sleep_interval = microseconds(static_cast<int64_t>(sleep_s * 1e6));
     // the C++ subscribers try to attach only while the timeout lasts: 0 would never try. The binding attaches only
@@ -279,6 +293,8 @@ struct SubBase {
     virtual bool publisher_alive() const = 0;
     virtual pid_t writer_pid() const = 0;  // as the segment records it (no syscall)
     virtual bool has_unread() = 0;
+    virtual uint64_t dropped() const = 0;
+    virtual bool broadcast() const = 0;
     virtual size_t max_size() const = 0;
     virtual size_t capacity() const = 0;
 };
@@ -303,7 +319,7 @@ struct Pub final : PubBase {
         // message wrote past n is cleared, not all N bytes each time
         if (n < dirty) std::memset(buf->data + n, 0, dirty - n);
         dirty = n;
-        if (opts.policy == fastmq::WaitPolicy::NonBlocking || timeout_s <= 0) return pub.try_publish(*buf);
+        if (opts.policy == fastmq::WaitPolicy::NonBlocking || opts.broadcast || timeout_s <= 0) return pub.try_publish(*buf);
         return pub.publish(*buf, to_ms(timeout_s));
     }
     size_t max_size() const override { return N; }
@@ -333,6 +349,8 @@ struct Sub final : SubBase {
     bool publisher_alive() const override { return sub.is_publisher_alive(); }
     pid_t writer_pid() const override { return sub.publisher_pid(); }
     bool has_unread() override { return sub.has_unread(); }
+    uint64_t dropped() const override { return sub.dropped(); }
+    bool broadcast() const override { return sub.broadcast(); }
     size_t max_size() const override { return N; }
     size_t capacity() const override { return C; }
 };
@@ -365,9 +383,10 @@ auto pick_inline(size_t max_size, size_t cap, List<Ns...>, const std::string& na
 class Publisher {
 public:
     Publisher(const std::string& topic, size_t max_size, size_t capacity, fastmq::WaitPolicy policy, double sleep_s,
-              bool unlink_on_exit)
-        : topic_(shm_name(topic)),
-          impl_(pick_inline<Pub>(max_size, capacity, InlineSizes{}, topic_, make_options(policy, sleep_s, 0, unlink_on_exit), "Publisher")) {}
+              bool unlink_on_exit, bool broadcast)
+        : topic_(shm_name(topic)), broadcast_(broadcast),
+          impl_(pick_inline<Pub>(max_size, capacity, InlineSizes{}, topic_,
+                                 make_options(policy, sleep_s, 0, unlink_on_exit, broadcast), "Publisher")) {}
 
     bool publish(py::buffer data, uint32_t type, uint64_t timestamp_ns, double timeout) {
         py::buffer_info info = data.request();  // any C-contiguous buffer is sent as its bytes
@@ -381,6 +400,7 @@ public:
     const std::string& topic() const { return topic_; }
     size_t max_size() const { return impl_->max_size(); }
     size_t capacity() const { return impl_->capacity(); }
+    bool broadcast() const { return broadcast_; }
 
     static bool contiguous(const py::buffer_info& info) {
         py::ssize_t stride = info.itemsize;
@@ -393,6 +413,7 @@ public:
 
 private:
     std::string topic_;
+    bool broadcast_;
     std::unique_ptr<PubBase> impl_;
     ObjLock lock_;  // around impl_->publish (it shares one message buffer, and the ring has one writer)
 };
@@ -402,8 +423,10 @@ public:
     Subscriber(const std::string& topic, size_t max_size, size_t capacity, fastmq::WaitPolicy policy, double sleep_s,
                double connect_timeout, bool unlink_on_exit, bool reconnect)
         : topic_(shm_name(topic)), max_size_(max_size), capacity_(capacity),
-          link_(topic_, [this, o = make_options(policy, sleep_s, connect_timeout, unlink_on_exit)] {
-                    return pick_inline<Sub>(max_size_, capacity_, InlineSizes{}, topic_, o, "Subscriber");
+          link_(topic_, [this, o = make_options(policy, sleep_s, connect_timeout, unlink_on_exit)](bool late) {
+                    fastmq::NodeOptions opts = o;
+                    opts.from_oldest = late;
+                    return pick_inline<Sub>(max_size_, capacity_, InlineSizes{}, topic_, opts, "Subscriber");
                 }, reconnect) {
         check_sizes();
         bool ok;
@@ -467,6 +490,17 @@ public:
         Locked lock(lock_);
         return link_.attaches();
     }
+    // messages missed (broadcast mode), over every attachment
+    uint64_t dropped() {
+        Locked lock(lock_);
+        link_.get();
+        return link_.dropped();
+    }
+    bool broadcast() {
+        Locked lock(lock_);
+        SubBase* b = link_.get();
+        return b && b->broadcast();
+    }
 
 private:
     std::string topic_;
@@ -528,6 +562,7 @@ struct ArenaSubBase {
     virtual bool publisher_alive() const = 0;
     virtual pid_t writer_pid() const = 0;  // as the segment records it (no syscall)
     virtual bool has_unread() = 0;
+    virtual uint64_t dropped() const { return 0; }  // queue mode only
     virtual size_t capacity() const = 0;
     virtual size_t arena_bytes() const = 0;
 };
@@ -715,7 +750,7 @@ public:
     ArenaSubscriber(const std::string& topic, size_t capacity, size_t arena_mb, fastmq::WaitPolicy policy, double sleep_s,
                     double connect_timeout, bool unlink_on_exit, bool reconnect)
         : topic_(shm_name(topic)), capacity_(capacity), arena_mb_(arena_mb),
-          link_(topic_, [this, o = make_options(policy, sleep_s, connect_timeout, unlink_on_exit)] {
+          link_(topic_, [this, o = make_options(policy, sleep_s, connect_timeout, unlink_on_exit)](bool) {
                     return pick_arena<ASub>(capacity_, arena_mb_, ArenaCaps{}, topic_, o, "ArenaSubscriber");
                 }, reconnect) {
         bool cap_ok = false, mb_ok = false;
@@ -863,9 +898,11 @@ PYBIND11_MODULE(_fastmq, m) {
     py::class_<Publisher>(m, "Publisher",
         "Writes a topic (creating it, private to this user). One publisher per topic: another live one, in another "
         "process or in this one, raises RuntimeError.")
-        .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, bool>(), py::arg("topic"),
+        .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, bool, bool>(), py::arg("topic"),
              py::arg("max_size") = 256, py::arg("capacity") = 64, py::arg("policy") = fastmq::WaitPolicy::Hybrid,
-             py::arg("sleep") = 100e-6, py::arg("unlink_on_exit") = false)
+             py::arg("sleep") = 100e-6, py::arg("unlink_on_exit") = false, py::arg("broadcast") = false,
+             "broadcast: any number of subscribers, each gets every message (the publisher never waits; a subscriber a "
+             "whole ring behind skips ahead, Subscriber.dropped). False: one subscriber, publish waits while it is full.")
         .def("publish", &Publisher::publish, py::arg("data"), py::arg("type") = 0, py::arg("timestamp_ns") = 0,
              py::arg("timeout") = 0.05,
              "Send `data` (bytes or any C-contiguous buffer, e.g. a numpy array) of at most max_size bytes. "
@@ -873,11 +910,13 @@ PYBIND11_MODULE(_fastmq, m) {
              "False if it stayed full.")
         .def_property_readonly("topic", &Publisher::topic)
         .def_property_readonly("max_size", &Publisher::max_size)
-        .def_property_readonly("capacity", &Publisher::capacity);
+        .def_property_readonly("capacity", &Publisher::capacity)
+        .def_property_readonly("broadcast", &Publisher::broadcast);
 
     py::class_<Subscriber>(m, "Subscriber",
         "Reads a topic. It may start before its publisher and re-attaches when the publisher starts over "
-        "(reconnect=True): receive() waits for one as for a message.")
+        "(reconnect=True): receive() waits for one as for a message. On a broadcast topic any number of subscribers "
+        "each get every message.")
         .def(py::init<const std::string&, size_t, size_t, fastmq::WaitPolicy, double, double, bool, bool>(), py::arg("topic"),
              py::arg("max_size") = 256, py::arg("capacity") = 64, py::arg("policy") = fastmq::WaitPolicy::Hybrid,
              py::arg("sleep") = 100e-6, py::arg("connect_timeout") = 0.0, py::arg("unlink_on_exit") = false,
@@ -893,7 +932,10 @@ PYBIND11_MODULE(_fastmq, m) {
         .def_property_readonly("capacity", &Subscriber::capacity)
         .def_property_readonly("publisher_alive", &Subscriber::publisher_alive, "Attached, and its publisher is running.")
         .def_property_readonly("attached", &Subscriber::attached, "Attached to a segment (its publisher may be gone).")
-        .def_property_readonly("attaches", &Subscriber::attaches, "How many times it attached (more than 1: reconnected).");
+        .def_property_readonly("attaches", &Subscriber::attaches, "How many times it attached (more than 1: reconnected).")
+        .def_property_readonly("dropped", &Subscriber::dropped,
+                               "Broadcast topics: messages this subscriber missed (it fell a whole ring behind).")
+        .def_property_readonly("broadcast", &Subscriber::broadcast, "The topic is in broadcast mode (many subscribers).");
 
     py::class_<SharedBuffer>(m, "SharedBuffer", py::buffer_protocol(),
                              "Memory in a shared-memory segment; keeps the segment mapped while any view of it lives.")
